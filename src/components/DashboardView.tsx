@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
-import { Activity, AlertTriangle, CheckCheck, ExternalLink, HardDrive, RefreshCw, ShieldCheck, Trash2 } from 'lucide-react';
+import { Activity, AlertTriangle, BarChart3, CheckCheck, ExternalLink, HardDrive, RefreshCw, ShieldCheck, Trash2 } from 'lucide-react';
 import { describeCaptureResolutionMode, getJakartaNowParts, summarizeEmbeddingDimensions } from '../lib/attendanceEngine';
+import { buildDailyAttendanceTrend } from '../lib/attendanceTrend';
 import type { AppDatabase, WorkerStatusResponse } from '../types';
 
 interface DashboardViewProps {
@@ -30,6 +31,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
   const today = getJakartaNowParts().dateStr;
   const todayRecords = db.daily_attendance.filter((d) => d.tanggal === today);
+  const trend7d = buildDailyAttendanceTrend(db.daily_attendance, today, 7);
+  const [selectedTrendDate, setSelectedTrendDate] = useState<string>(today);
+  const activeTrendDay =
+    trend7d.days.find((d) => d.dateStr === selectedTrendDate) ?? trend7d.days[trend7d.days.length - 1];
 
   const countStatus = (st: string) => todayRecords.filter((d) => d.status === st).length;
   const totalAktif = db.students.filter((s) => s.status === 'AKTIF').length;
@@ -256,6 +261,250 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
           ))}
         </div>
+      </section>
+
+      {/* 7-Day Daily Attendance Trend Bar Chart */}
+      <section
+        aria-label="Tren Kehadiran Harian 7 Hari Terakhir"
+        className="bg-white border border-slate-200 rounded-lg p-5 space-y-4"
+      >
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <BarChart3 className="w-4 h-4 text-emerald-700 mt-0.5 shrink-0" />
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900">
+                Tren Kehadiran Harian (7 Hari Terakhir)
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Grafik batang jumlah kehadiran siswa per hari untuk pemantauan Admin &amp; Guru BK.
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-3 text-xs">
+            <div className="rounded-md bg-emerald-50 border border-emerald-200 px-2.5 py-1 font-mono tabular-nums text-emerald-900">
+              Total Hadir 7 Hr: <strong>{trend7d.totalHadir7d}</strong>
+            </div>
+            <div className="rounded-md bg-slate-50 border border-slate-200 px-2.5 py-1 font-mono tabular-nums text-slate-800">
+              Rata-rata/Hari Aktif: <strong>{trend7d.avgHadirPerActiveDay}</strong>
+            </div>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[11px] text-slate-600">
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-2.5 h-2.5 rounded-sm bg-emerald-600 inline-block" />
+            Tepat Waktu
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-2.5 h-2.5 rounded-sm bg-amber-500 inline-block" />
+            Terlambat
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-2.5 h-2.5 rounded-sm bg-sky-500 inline-block" />
+            Belum Tap Keluar
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-2.5 h-2.5 rounded-sm bg-slate-400 inline-block" />
+            Izin / Sakit
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-2.5 h-2.5 rounded-sm bg-rose-500 inline-block" />
+            Alpa
+          </span>
+        </div>
+
+        {(() => {
+          const chartMax = Math.max(4, trend7d.maxAnyBar);
+          const plotLeft = 40;
+          const plotTop = 24;
+          const plotWidth = 860;
+          const plotHeight = 148;
+          const colSlot = plotWidth / trend7d.days.length;
+          const barWidth = Math.min(54, colSlot * 0.52);
+          const yTicks = [0, Math.round(chartMax / 2), chartMax];
+
+          return (
+            <div className="space-y-3">
+              <div className="w-full overflow-x-auto">
+                <svg
+                  viewBox="0 0 920 216"
+                  className="w-full min-w-[560px] h-52 select-none"
+                  role="img"
+                  aria-label="Diagram batang tren kehadiran harian 7 hari terakhir"
+                >
+                  {yTicks.map((tick) => {
+                    const yPos = plotTop + plotHeight - (tick / chartMax) * plotHeight;
+                    return (
+                      <g key={`y-${tick}`}>
+                        <line
+                          x1={plotLeft}
+                          y1={yPos}
+                          x2={plotLeft + plotWidth}
+                          y2={yPos}
+                          stroke={tick === 0 ? '#cbd5e1' : '#e2e8f0'}
+                          strokeDasharray={tick === 0 ? undefined : '4 4'}
+                          strokeWidth={1}
+                        />
+                        <text
+                          x={plotLeft - 8}
+                          y={yPos + 4}
+                          textAnchor="end"
+                          fill="#64748b"
+                          fontSize="11"
+                          fontFamily="monospace"
+                        >
+                          {tick}
+                        </text>
+                      </g>
+                    );
+                  })}
+
+                  {trend7d.days.map((day, idx) => {
+                    const cx = plotLeft + colSlot * idx + colSlot / 2;
+                    const x = cx - barWidth / 2;
+                    const baseY = plotTop + plotHeight;
+
+                    const segments = [
+                      { key: 'hadir', count: day.hadir, fill: '#059669' },
+                      { key: 'terlambat', count: day.terlambat, fill: '#f59e0b' },
+                      { key: 'tidakKeluar', count: day.tidakKeluar, fill: '#0ea5e9' },
+                      { key: 'izinSakit', count: day.izinSakit, fill: '#94a3b8' },
+                      { key: 'alpa', count: day.alpa, fill: '#f43f5e' },
+                    ];
+
+                    let currentTop = baseY;
+                    const rects = segments
+                      .filter((seg) => seg.count > 0)
+                      .map((seg) => {
+                        const segH = (seg.count / chartMax) * plotHeight;
+                        currentTop -= segH;
+                        return {
+                          key: seg.key,
+                          y: currentTop,
+                          h: Math.max(2, segH),
+                          fill: seg.fill,
+                        };
+                      });
+
+                    const totalBarValue = day.totalHadir + day.izinSakit + day.alpa;
+                    const isSelected = activeTrendDay?.dateStr === day.dateStr;
+                    const isToday = day.dateStr === today;
+
+                    return (
+                      <g
+                        key={day.dateStr}
+                        className="cursor-pointer"
+                        onClick={() => setSelectedTrendDate(day.dateStr)}
+                      >
+                        <title>
+                          {`${day.weekdayShort} ${day.shortDate}: Hadir ${day.totalHadir} (Tepat ${day.hadir}, Terlambat ${day.terlambat}, Blm Keluar ${day.tidakKeluar}), Izin/Sakit ${day.izinSakit}, Alpa ${day.alpa}`}
+                        </title>
+                        {isSelected && (
+                          <rect
+                            x={x - 6}
+                            y={plotTop - 4}
+                            width={barWidth + 12}
+                            height={plotHeight + 8}
+                            rx={6}
+                            fill="#f1f5f9"
+                          />
+                        )}
+                        {totalBarValue === 0 ? (
+                          <rect
+                            x={x}
+                            y={baseY - 3}
+                            width={barWidth}
+                            height={3}
+                            rx={1.5}
+                            fill="#e2e8f0"
+                          />
+                        ) : (
+                          rects.map((r) => (
+                            <rect
+                              key={r.key}
+                              x={x}
+                              y={r.y}
+                              width={barWidth}
+                              height={r.h}
+                              rx={2}
+                              fill={r.fill}
+                            />
+                          ))
+                        )}
+                        <text
+                          x={cx}
+                          y={Math.max(13, currentTop - 6)}
+                          textAnchor="middle"
+                          fill={day.totalHadir > 0 ? '#0f172a' : '#94a3b8'}
+                          fontSize="11"
+                          fontWeight="600"
+                          fontFamily="monospace"
+                        >
+                          {day.totalHadir}
+                        </text>
+                        <text
+                          x={cx}
+                          y={baseY + 17}
+                          textAnchor="middle"
+                          fill={isToday ? '#047857' : '#334155'}
+                          fontSize="11"
+                          fontWeight={isToday || isSelected ? '700' : '500'}
+                        >
+                          {isToday ? 'Hari Ini' : day.weekdayShort}
+                        </text>
+                        <text
+                          x={cx}
+                          y={baseY + 32}
+                          textAnchor="middle"
+                          fill="#64748b"
+                          fontSize="10"
+                          fontFamily="monospace"
+                        >
+                          {day.shortDate}
+                        </text>
+                      </g>
+                    );
+                  })}
+                </svg>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100">
+                <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Pilih tanggal detail tren">
+                  {trend7d.days.map((day) => {
+                    const isSelected = activeTrendDay?.dateStr === day.dateStr;
+                    return (
+                      <button
+                        key={`btn-${day.dateStr}`}
+                        type="button"
+                        onClick={() => setSelectedTrendDate(day.dateStr)}
+                        aria-pressed={isSelected}
+                        className={`px-2 py-1 rounded text-[11px] font-mono tabular-nums transition-colors ${
+                          isSelected
+                            ? 'bg-emerald-700 text-white font-semibold'
+                            : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                        }`}
+                      >
+                        {day.weekdayShort} {day.shortDate}
+                      </button>
+                    );
+                  })}
+                </div>
+                {activeTrendDay && (
+                  <div className="text-xs text-slate-600 font-mono tabular-nums">
+                    <span className="font-sans font-semibold text-slate-800 mr-1.5">
+                      {activeTrendDay.dateStr === today ? 'Hari Ini' : `${activeTrendDay.weekdayShort}, ${activeTrendDay.shortDate}`}:
+                    </span>
+                    Hadir <strong className="text-emerald-700">{activeTrendDay.totalHadir}</strong> · Tepat{' '}
+                    <strong>{activeTrendDay.hadir}</strong> · Telat{' '}
+                    <strong className="text-amber-700">{activeTrendDay.terlambat}</strong> · Izin/Sakit{' '}
+                    <strong>{activeTrendDay.izinSakit}</strong> · Alpa{' '}
+                    <strong className="text-rose-700">{activeTrendDay.alpa}</strong>
+                  </div>
+                )}
+              </div>
+            </div>
+          );
+        })()}
       </section>
 
       {/* Live Face AI & RTSP Worker Monitor */}

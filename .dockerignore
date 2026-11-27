@@ -12,6 +12,7 @@ docs
 !.env.example
 .playwright-cli
 .aistudio
+public/assets
 tmp
 *.log
 npm-debug.log*

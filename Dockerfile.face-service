@@ -1,7 +1,7 @@
 # ==============================================================================
 # Stage 1: Build Rust Face Service (MediaPipe BlazeFace + FaceLandmark + ArcFace 512-D)
 # ==============================================================================
-FROM rust:1.83-slim-bookworm AS rust-face-builder
+FROM rust:1-slim-bookworm AS rust-face-builder
 WORKDIR /build
 RUN apt-get update && apt-get install -y --no-install-recommends \
       pkg-config libssl-dev g++ ca-certificates \
