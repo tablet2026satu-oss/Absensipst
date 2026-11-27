@@ -1,0 +1,40 @@
+# ==============================================================================
+# Stage 1: Build Rust Face Service (MediaPipe BlazeFace + FaceLandmark + ArcFace 512-D)
+# ==============================================================================
+FROM rust:1.83-slim-bookworm AS rust-face-builder
+WORKDIR /build
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      pkg-config libssl-dev g++ ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+COPY services/face-service-rs/Cargo.toml ./Cargo.toml
+COPY services/face-service-rs/src ./src
+RUN cargo test --release && cargo build --release && strip /build/target/release/face-service-rs
+
+# ==============================================================================
+# Stage 2: Minimal Runtime Container (Zero Python, Pure Rust + FFmpeg + ONNX)
+# ==============================================================================
+FROM debian:bookworm-slim
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    TZ=Asia/Jakarta \
+    FACE_PORT=8001 \
+    DATA_DIR=/app/data \
+    WA_STORAGE_DIR=/app/storage \
+    MEDIAPIPE_MODEL_DIR=/app/models/mediapipe_arcface \
+    BLAZEFACE_FULL_RANGE=1 \
+    RUST_LOG=info
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ffmpeg curl ca-certificates tzdata libgomp1 libstdc++6 \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /app/bin /app/models/mediapipe_arcface /app/data/snapshots /app/storage/secrets
+
+COPY --from=rust-face-builder /build/target/release/face-service-rs /app/bin/face-service-rs
+RUN chmod +x /app/bin/face-service-rs
+
+HEALTHCHECK --interval=20s --timeout=5s --start-period=15s --retries=3 \
+  CMD curl -sf "http://127.0.0.1:${FACE_PORT:-8001}/health" || exit 1
+
+CMD ["/app/bin/face-service-rs"]
