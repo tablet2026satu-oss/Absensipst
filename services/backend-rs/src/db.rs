@@ -1899,30 +1899,30 @@ impl DbPool {
         let settings = merge_and_normalize_settings(settings_row.as_deref());
         let disk_bytes = compute_dir_bytes(data_dir);
 
-        Ok(json!({
-            "users": users,
-            "jurusans": jurusans,
-            "kelas": kelas,
-            "students": students,
-            "gates": gates,
-            "cameras": cameras,
-            "schedules": schedules,
-            "kelas_overrides": kelas_overrides,
-            "schedule_exceptions": schedule_exceptions,
-            "attendance_logs": attendance_logs,
-            "daily_attendance": daily_attendance,
-            "anonymous_clusters": anonymous_clusters,
-            "visitors": visitors,
-            "face_update_history": face_update_history,
-            "face_update_reviews": face_update_reviews,
-            "wa_queue": wa_queue,
-            "wa_accounts": wa_accounts,
-            "wa_templates": wa_templates,
-            "notifications": notifications,
-            "guest_access_logs": guest_access_logs,
-            "settings": settings,
-            "storage_bytes_simulated": disk_bytes,
-        }))
+        let mut root = Map::new();
+        root.insert("users".into(), Value::Array(users));
+        root.insert("jurusans".into(), serde_json::to_value(jurusans)?);
+        root.insert("kelas".into(), serde_json::to_value(kelas)?);
+        root.insert("students".into(), Value::Array(students));
+        root.insert("gates".into(), Value::Array(gates));
+        root.insert("cameras".into(), Value::Array(cameras));
+        root.insert("schedules".into(), Value::Array(schedules));
+        root.insert("kelas_overrides".into(), Value::Array(kelas_overrides));
+        root.insert("schedule_exceptions".into(), Value::Array(schedule_exceptions));
+        root.insert("attendance_logs".into(), Value::Array(attendance_logs));
+        root.insert("daily_attendance".into(), Value::Array(daily_attendance));
+        root.insert("anonymous_clusters".into(), Value::Array(anonymous_clusters));
+        root.insert("visitors".into(), Value::Array(visitors));
+        root.insert("face_update_history".into(), Value::Array(face_update_history));
+        root.insert("face_update_reviews".into(), Value::Array(face_update_reviews));
+        root.insert("wa_queue".into(), Value::Array(wa_queue));
+        root.insert("wa_accounts".into(), Value::Array(wa_accounts));
+        root.insert("wa_templates".into(), Value::Array(wa_templates));
+        root.insert("notifications".into(), Value::Array(notifications));
+        root.insert("guest_access_logs".into(), Value::Array(guest_access_logs));
+        root.insert("settings".into(), settings);
+        root.insert("storage_bytes_simulated".into(), json!(disk_bytes));
+        Ok(Value::Object(root))
     }
 }
 
@@ -2081,52 +2081,52 @@ fn ensure_initial_seed(conn: &Connection) -> Result<()> {
 }
 
 pub fn default_settings_json() -> Value {
-    json!({
-        "school_name": "SMK Negeri Unggulan",
-        "threshold_confidence": 0.60,
-        "threshold_recognition": 0.70,
-        "threshold_clustering": 0.70,
-        "match_margin_min": 0.08,
-        "vote_threshold": 0.65,
-        "vote_window_sec": 10,
-        "adaptive_threshold_enabled": true,
-        "threshold_high_quality": 0.60,
-        "threshold_mid_quality": 0.75,
-        "min_face_size": 320,
-        "max_face_size": 0,
-        "blur_threshold": 100,
-        "max_yaw_deg": 30,
-        "max_pitch_deg": 25,
-        "debug_detection": false,
-        "min_snapshot_quality": 0.70,
-        "capture_max_width": 1920,
-        "capture_jpeg_quality": 92,
-        "cluster_ready_hits": 5,
-        "cluster_ready_days": 1,
-        "cluster_sighting_interval_min": 30,
-        "cluster_archive_days": 90,
-        "cluster_delete_days": 180,
-        "weight_confidence": 0.30,
-        "weight_size": 0.25,
-        "weight_sharpness": 0.25,
-        "weight_frontal": 0.20,
-        "cutoff_keluar": "18:00:00",
-        "wa_provider": "WA_WEB",
-        "wa_api_key": "",
-        "wa_phone_number_id": "",
-        "wa_delay_after_pulang_menit": 60,
-        "wa_auto_dispatch_enabled": true,
-        "tts_mode": "AUTO_ADAPTIVE",
-        "tts_max_age_sec": 3,
-        "tts_burst_threshold": 3,
-        "face_maintenance_target": 0.80,
-        "auto_backup_enabled": true,
-        "backup_retention_count": 2,
-        "auto_reembed_enabled": true,
-        "last_nightly_reembed_date": null,
-        "last_nightly_reembed_summary": null,
-        "production_mode": true,
-    })
+    let mut m = Map::new();
+    m.insert("school_name".into(), json!("SMK Negeri Unggulan"));
+    m.insert("threshold_confidence".into(), json!(0.60));
+    m.insert("threshold_recognition".into(), json!(0.70));
+    m.insert("threshold_clustering".into(), json!(0.70));
+    m.insert("match_margin_min".into(), json!(0.08));
+    m.insert("vote_threshold".into(), json!(0.65));
+    m.insert("vote_window_sec".into(), json!(10));
+    m.insert("adaptive_threshold_enabled".into(), json!(true));
+    m.insert("threshold_high_quality".into(), json!(0.60));
+    m.insert("threshold_mid_quality".into(), json!(0.75));
+    m.insert("min_face_size".into(), json!(320));
+    m.insert("max_face_size".into(), json!(0));
+    m.insert("blur_threshold".into(), json!(100));
+    m.insert("max_yaw_deg".into(), json!(30));
+    m.insert("max_pitch_deg".into(), json!(25));
+    m.insert("debug_detection".into(), json!(false));
+    m.insert("min_snapshot_quality".into(), json!(0.70));
+    m.insert("capture_max_width".into(), json!(1920));
+    m.insert("capture_jpeg_quality".into(), json!(92));
+    m.insert("cluster_ready_hits".into(), json!(5));
+    m.insert("cluster_ready_days".into(), json!(1));
+    m.insert("cluster_sighting_interval_min".into(), json!(30));
+    m.insert("cluster_archive_days".into(), json!(90));
+    m.insert("cluster_delete_days".into(), json!(180));
+    m.insert("weight_confidence".into(), json!(0.30));
+    m.insert("weight_size".into(), json!(0.25));
+    m.insert("weight_sharpness".into(), json!(0.25));
+    m.insert("weight_frontal".into(), json!(0.20));
+    m.insert("cutoff_keluar".into(), json!("18:00:00"));
+    m.insert("wa_provider".into(), json!("WA_WEB"));
+    m.insert("wa_api_key".into(), json!(""));
+    m.insert("wa_phone_number_id".into(), json!(""));
+    m.insert("wa_delay_after_pulang_menit".into(), json!(60));
+    m.insert("wa_auto_dispatch_enabled".into(), json!(true));
+    m.insert("tts_mode".into(), json!("AUTO_ADAPTIVE"));
+    m.insert("tts_max_age_sec".into(), json!(3));
+    m.insert("tts_burst_threshold".into(), json!(3));
+    m.insert("face_maintenance_target".into(), json!(0.80));
+    m.insert("auto_backup_enabled".into(), json!(true));
+    m.insert("backup_retention_count".into(), json!(2));
+    m.insert("auto_reembed_enabled".into(), json!(true));
+    m.insert("last_nightly_reembed_date".into(), Value::Null);
+    m.insert("last_nightly_reembed_summary".into(), Value::Null);
+    m.insert("production_mode".into(), json!(true));
+    Value::Object(m)
 }
 
 fn clamp_f64_2(v: Option<&Value>, min: f64, max: f64, default: f64) -> f64 {
