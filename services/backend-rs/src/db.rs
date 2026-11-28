@@ -1,7 +1,11 @@
 use std::{
+    collections::{HashMap, HashSet},
     fs,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
 };
 
 use anyhow::{Context, Result};
@@ -9,9 +13,17 @@ use chrono::Utc;
 use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Map, Value};
 
-use crate::config::now_epoch_ms;
+use crate::{
+    config::now_epoch_ms,
+    excel::{
+        classify_academic_transition, normalize_excel_birth_date, normalize_student_status,
+        normalize_wa_phone, parse_kelas_hierarchy, ImportCell,
+    },
+};
+
+const DAILY_WINDOW_DAYS: i64 = 180;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UserPublic {
@@ -44,9 +56,102 @@ impl From<&UserRecord> for UserPublic {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JurusanRecord {
+    pub id: i64,
+    pub kode: String,
+    pub nama: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KelasRecord {
+    pub id: i64,
+    pub jurusan_id: i64,
+    pub tingkat: String,
+    pub nama: String,
+    pub shift: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudentRecord {
+    pub id: i64,
+    pub nis: String,
+    pub nisn: String,
+    pub nama: String,
+    pub nickname: String,
+    pub kelas_id: i64,
+    pub tanggal_lahir: String,
+    pub status: String,
+    pub embedding: Option<Vec<f32>>,
+    pub embedding_quality_score: f64,
+    pub embedding_updated_at: Option<String>,
+    pub foto_ref: Option<String>,
+    pub wa_ortu: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AutocompleteStudentItem {
+    pub id: i64,
+    pub nama: String,
+    pub nisn: String,
+    pub nis: String,
+    pub kelas: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcademicTransitionItem {
+    pub nisn: String,
+    pub nama: String,
+    pub old_kelas: String,
+    pub new_kelas: String,
+    pub transition: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportExcelSummary {
+    pub ok: bool,
+    pub total: usize,
+    pub imported: usize,
+    pub updated: usize,
+    pub skipped: usize,
+    pub promoted: usize,
+    pub retained: usize,
+    pub transferred: usize,
+    pub graduated: usize,
+    pub created_classes: Vec<String>,
+    pub transitions: Vec<AcademicTransitionItem>,
+    pub errors: Vec<String>,
+    pub has_changes: bool,
+    pub recent_names: Vec<String>,
+}
+
+#[derive(Debug)]
+pub enum DbOpError {
+    BadRequest(String),
+    NotFound(String),
+    Conflict(String),
+    Internal(anyhow::Error),
+}
+
+impl From<anyhow::Error> for DbOpError {
+    fn from(err: anyhow::Error) -> Self {
+        Self::Internal(err)
+    }
+}
+
+impl From<rusqlite::Error> for DbOpError {
+    fn from(err: rusqlite::Error) -> Self {
+        Self::Internal(err.into())
+    }
+}
+
 #[derive(Clone)]
 pub struct DbPool {
     conn: Arc<Mutex<Connection>>,
+    version: Arc<AtomicU64>,
 }
 
 impl DbPool {
@@ -347,9 +452,20 @@ impl DbPool {
         ensure_column(&conn, "wa_accounts", "gateway_account_id", "INTEGER")?;
         ensure_column(&conn, "wa_accounts", "last_error", "TEXT")?;
 
+        ensure_initial_seed(&conn)?;
+
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            version: Arc::new(AtomicU64::new(1)),
         })
+    }
+
+    pub fn get_db_version(&self) -> u64 {
+        self.version.load(Ordering::Relaxed)
+    }
+
+    fn bump_version(&self) {
+        self.version.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn has_active_admin_user(&self) -> Result<bool> {
@@ -447,7 +563,7 @@ impl DbPool {
         let mut settings_obj = existing_settings
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
             .filter(|v| v.is_object())
-            .unwrap_or_else(|| serde_json::json!({}));
+            .unwrap_or_else(default_settings_json);
 
         if let Some(map) = settings_obj.as_object_mut() {
             map.insert(
@@ -464,6 +580,8 @@ impl DbPool {
         )?;
 
         tx.commit()?;
+        drop(conn);
+        self.bump_version();
 
         Ok(UserRecord {
             id: next_user_id,
@@ -476,11 +594,14 @@ impl DbPool {
     }
 
     pub fn update_user_password(&self, user_id: i64, new_hash: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        conn.execute(
-            "UPDATE users SET password_hash = ?1 WHERE id = ?2",
-            params![new_hash, user_id],
-        )?;
+        {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            conn.execute(
+                "UPDATE users SET password_hash = ?1 WHERE id = ?2",
+                params![new_hash, user_id],
+            )?;
+        }
+        self.bump_version();
         Ok(())
     }
 
@@ -576,6 +697,1547 @@ impl DbPool {
         )?;
         Ok((logs_today, daily_today, pending_clusters, ready_clusters))
     }
+
+    // =========================================================================
+    // MODUL 2: USERS, JURUSAN, KELAS, STUDENTS, IMPORT & BOOTSTRAP
+    // =========================================================================
+
+    pub fn create_user(
+        &self,
+        name: &str,
+        email: &str,
+        role: &str,
+        password_hash: &str,
+    ) -> Result<(), DbOpError> {
+        {
+            let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let tx = conn.transaction()?;
+            let exists: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM users WHERE LOWER(email) = ?1",
+                params![email],
+                |r| r.get(0),
+            )?;
+            if exists > 0 {
+                return Err(DbOpError::Conflict("Email sudah terdaftar.".to_string()));
+            }
+            let next_id: i64 =
+                tx.query_row("SELECT COALESCE(MAX(id), 0) + 1 FROM users", [], |r| r.get(0))?;
+            tx.execute(
+                "INSERT INTO users (id, name, email, role, is_active, password_hash) VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+                params![next_id, name, email, role, password_hash],
+            )?;
+            tx.commit()?;
+        }
+        self.bump_version();
+        Ok(())
+    }
+
+    pub fn toggle_user(&self, user_id: i64) -> Result<bool, DbOpError> {
+        let changed = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let affected = conn.execute(
+                "UPDATE users SET is_active = CASE WHEN is_active = 1 THEN 0 ELSE 1 END WHERE id = ?1",
+                params![user_id],
+            )?;
+            affected > 0
+        };
+        if changed {
+            self.bump_version();
+        }
+        Ok(changed)
+    }
+
+    pub fn list_jurusans_and_kelas(&self) -> Result<(Vec<JurusanRecord>, Vec<KelasRecord>)> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let jurusans = read_jurusans_conn(&conn)?;
+        let kelas = read_kelas_conn(&conn)?;
+        Ok((jurusans, kelas))
+    }
+
+    pub fn create_jurusan(&self, kode: &str, nama: &str) -> Result<JurusanRecord, DbOpError> {
+        let jur = {
+            let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let tx = conn.transaction()?;
+            let exists: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM jurusans WHERE UPPER(kode) = ?1",
+                params![kode],
+                |r| r.get(0),
+            )?;
+            if exists > 0 {
+                return Err(DbOpError::Conflict(format!(
+                    "Kode jurusan {kode} sudah ada."
+                )));
+            }
+            let next_id: i64 =
+                tx.query_row("SELECT COALESCE(MAX(id), 0) + 1 FROM jurusans", [], |r| {
+                    r.get(0)
+                })?;
+            tx.execute(
+                "INSERT INTO jurusans (id, kode, nama) VALUES (?1, ?2, ?3)",
+                params![next_id, kode, nama],
+            )?;
+            tx.commit()?;
+            JurusanRecord {
+                id: next_id,
+                kode: kode.to_string(),
+                nama: nama.to_string(),
+            }
+        };
+        self.bump_version();
+        Ok(jur)
+    }
+
+    pub fn delete_jurusan(&self, jurusan_id: i64) -> Result<(), DbOpError> {
+        {
+            let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let tx = conn.transaction()?;
+            let student_count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM students s INNER JOIN kelas k ON s.kelas_id = k.id WHERE k.jurusan_id = ?1",
+                params![jurusan_id],
+                |r| r.get(0),
+            )?;
+            if student_count > 0 {
+                return Err(DbOpError::Conflict(format!(
+                    "Tidak dapat menghapus jurusan karena masih memiliki {student_count} siswa aktif/terdaftar. Pindahkan atau hapus siswa terlebih dahulu."
+                )));
+            }
+            tx.execute(
+                "DELETE FROM kelas WHERE jurusan_id = ?1",
+                params![jurusan_id],
+            )?;
+            tx.execute(
+                "DELETE FROM schedules WHERE jurusan_id = ?1",
+                params![jurusan_id],
+            )?;
+            tx.execute("DELETE FROM jurusans WHERE id = ?1", params![jurusan_id])?;
+            tx.commit()?;
+        }
+        self.bump_version();
+        Ok(())
+    }
+
+    pub fn create_kelas(
+        &self,
+        jurusan_id: i64,
+        tingkat: &str,
+        nama: &str,
+        shift: &str,
+    ) -> Result<KelasRecord, DbOpError> {
+        let kelas = {
+            let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let tx = conn.transaction()?;
+            let exists: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM kelas WHERE LOWER(nama) = LOWER(?1)",
+                params![nama],
+                |r| r.get(0),
+            )?;
+            if exists > 0 {
+                return Err(DbOpError::Conflict(format!(
+                    "Kelas \"{nama}\" sudah terdaftar."
+                )));
+            }
+            let next_id: i64 =
+                tx.query_row("SELECT COALESCE(MAX(id), 0) + 1 FROM kelas", [], |r| r.get(0))?;
+            tx.execute(
+                "INSERT INTO kelas (id, jurusan_id, tingkat, nama, shift) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![next_id, jurusan_id, tingkat, nama, shift],
+            )?;
+            tx.commit()?;
+            KelasRecord {
+                id: next_id,
+                jurusan_id,
+                tingkat: tingkat.to_string(),
+                nama: nama.to_string(),
+                shift: shift.to_string(),
+            }
+        };
+        self.bump_version();
+        Ok(kelas)
+    }
+
+    pub fn delete_kelas(&self, kelas_id: i64) -> Result<(), DbOpError> {
+        {
+            let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let tx = conn.transaction()?;
+            let student_count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM students WHERE kelas_id = ?1",
+                params![kelas_id],
+                |r| r.get(0),
+            )?;
+            if student_count > 0 {
+                return Err(DbOpError::Conflict(format!(
+                    "Kelas masih memiliki {student_count} siswa. Pindahkan siswa terlebih dahulu."
+                )));
+            }
+            tx.execute(
+                "DELETE FROM kelas_overrides WHERE kelas_id = ?1",
+                params![kelas_id],
+            )?;
+            tx.execute("DELETE FROM kelas WHERE id = ?1", params![kelas_id])?;
+            tx.commit()?;
+        }
+        self.bump_version();
+        Ok(())
+    }
+
+    pub fn autocomplete_students(&self, q_lower: &str) -> Result<Vec<AutocompleteStudentItem>> {
+        if q_lower.chars().count() < 3 {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let pattern = format!("%{q_lower}%");
+        let mut stmt = conn.prepare(
+            "SELECT s.id, s.nama, s.nisn, s.nis, COALESCE(k.nama, '-') AS kelas_nama
+             FROM students s
+             LEFT JOIN kelas k ON s.kelas_id = k.id
+             WHERE LOWER(s.nama) LIKE ?1 OR LOWER(s.nisn) LIKE ?1 OR LOWER(s.nis) LIKE ?1
+             ORDER BY s.id ASC
+             LIMIT 15",
+        )?;
+        let rows = stmt
+            .query_map(params![pattern], |r| {
+                Ok(AutocompleteStudentItem {
+                    id: r.get(0)?,
+                    nama: r.get(1)?,
+                    nisn: r.get(2)?,
+                    nis: r.get(3)?,
+                    kelas: r.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn create_student(
+        &self,
+        nis: &str,
+        nisn: &str,
+        nama: &str,
+        nickname: &str,
+        kelas_id: i64,
+        tanggal_lahir: &str,
+        status: &str,
+        wa_ortu: &str,
+    ) -> Result<StudentRecord, DbOpError> {
+        let student = {
+            let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let tx = conn.transaction()?;
+            let dup: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM students WHERE nis = ?1 OR nisn = ?2",
+                params![nis, nisn],
+                |r| r.get(0),
+            )?;
+            if dup > 0 {
+                return Err(DbOpError::Conflict(
+                    "NIS atau NISN sudah terdaftar.".to_string(),
+                ));
+            }
+            let next_id: i64 =
+                tx.query_row("SELECT COALESCE(MAX(id), 0) + 1 FROM students", [], |r| {
+                    r.get(0)
+                })?;
+            let created_at = Utc::now().to_rfc3339();
+            tx.execute(
+                "INSERT INTO students (
+                    id, nis, nisn, nama, nickname, kelas_id, tanggal_lahir, status,
+                    embedding, embedding_quality_score, embedding_updated_at, foto_ref, wa_ortu, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, 0, NULL, NULL, ?9, ?10)",
+                params![
+                    next_id,
+                    nis,
+                    nisn,
+                    nama,
+                    nickname,
+                    kelas_id,
+                    tanggal_lahir,
+                    status,
+                    wa_ortu,
+                    created_at
+                ],
+            )?;
+            tx.commit()?;
+            StudentRecord {
+                id: next_id,
+                nis: nis.to_string(),
+                nisn: nisn.to_string(),
+                nama: nama.to_string(),
+                nickname: nickname.to_string(),
+                kelas_id,
+                tanggal_lahir: tanggal_lahir.to_string(),
+                status: status.to_string(),
+                embedding: None,
+                embedding_quality_score: 0.0,
+                embedding_updated_at: None,
+                foto_ref: None,
+                wa_ortu: wa_ortu.to_string(),
+                created_at,
+            }
+        };
+        self.bump_version();
+        Ok(student)
+    }
+
+    pub fn update_student(
+        &self,
+        student_id: i64,
+        nama: Option<String>,
+        nickname: Option<String>,
+        kelas_id: Option<i64>,
+        tanggal_lahir: Option<String>,
+        status: Option<String>,
+        wa_ortu: Option<String>,
+    ) -> Result<StudentRecord, DbOpError> {
+        let updated = {
+            let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let tx = conn.transaction()?;
+            let mut st = read_student_by_id_tx(&tx, student_id)?
+                .ok_or_else(|| DbOpError::NotFound("Siswa tidak ditemukan.".to_string()))?;
+
+            if let Some(v) = nama {
+                st.nama = v;
+            }
+            if let Some(v) = nickname {
+                st.nickname = v;
+            }
+            if let Some(v) = kelas_id {
+                st.kelas_id = v;
+            }
+            if let Some(v) = tanggal_lahir {
+                st.tanggal_lahir = v;
+            }
+            if let Some(v) = status {
+                st.status = v;
+            }
+            if let Some(v) = wa_ortu {
+                st.wa_ortu = v;
+            }
+
+            tx.execute(
+                "UPDATE students
+                 SET nama = ?1, nickname = ?2, kelas_id = ?3, tanggal_lahir = ?4, status = ?5, wa_ortu = ?6
+                 WHERE id = ?7",
+                params![
+                    st.nama,
+                    st.nickname,
+                    st.kelas_id,
+                    st.tanggal_lahir,
+                    st.status,
+                    st.wa_ortu,
+                    st.id
+                ],
+            )?;
+            tx.commit()?;
+            st
+        };
+        self.bump_version();
+        Ok(updated)
+    }
+
+    pub fn delete_student(&self, student_id: i64) -> Result<(), DbOpError> {
+        {
+            let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let tx = conn.transaction()?;
+            tx.execute(
+                "DELETE FROM daily_attendance WHERE student_id = ?1",
+                params![student_id],
+            )?;
+            tx.execute(
+                "DELETE FROM attendance_logs WHERE student_id = ?1",
+                params![student_id],
+            )?;
+            tx.execute(
+                "DELETE FROM face_update_history WHERE student_id = ?1",
+                params![student_id],
+            )?;
+            tx.execute(
+                "DELETE FROM face_update_reviews WHERE student_id = ?1",
+                params![student_id],
+            )?;
+            tx.execute(
+                "DELETE FROM wa_queue WHERE student_id = ?1",
+                params![student_id],
+            )?;
+            tx.execute("DELETE FROM students WHERE id = ?1", params![student_id])?;
+            tx.commit()?;
+        }
+        self.bump_version();
+        Ok(())
+    }
+
+    pub fn import_students_batch(
+        &self,
+        rows: &[HashMap<String, ImportCell>],
+        update_existing: bool,
+        mark_missing_graduated: bool,
+    ) -> Result<ImportExcelSummary, DbOpError> {
+        let summary = {
+            let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let tx = conn.transaction()?;
+
+            let mut jurusans = read_jurusans_conn(&tx)?;
+            let mut kelas_list = read_kelas_conn(&tx)?;
+            let mut next_jur_id = jurusans.iter().map(|j| j.id).max().unwrap_or(0) + 1;
+            let mut next_kelas_id = kelas_list.iter().map(|k| k.id).max().unwrap_or(0) + 1;
+            let mut next_student_id: i64 =
+                tx.query_row("SELECT COALESCE(MAX(id), 0) + 1 FROM students", [], |r| {
+                    r.get(0)
+                })?;
+
+            // Index existing students by nisn & nis
+            struct ExistingStu {
+                id: i64,
+                nis: String,
+                nisn: String,
+                nama: String,
+                kelas_id: i64,
+                status: String,
+                wa_ortu: String,
+            }
+            let existing_list: Vec<ExistingStu> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id, nis, nisn, nama, kelas_id, status, wa_ortu FROM students ORDER BY id ASC",
+                )?;
+                let collected = stmt
+                    .query_map([], |r| {
+                        Ok(ExistingStu {
+                            id: r.get(0)?,
+                            nis: r.get(1)?,
+                            nisn: r.get(2)?,
+                            nama: r.get(3)?,
+                            kelas_id: r.get(4)?,
+                            status: r.get(5)?,
+                            wa_ortu: r.get(6)?,
+                        })
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                collected
+            };
+            let mut existing_by_nisn: HashMap<String, usize> = HashMap::new();
+            let mut existing_by_nis: HashMap<String, usize> = HashMap::new();
+            let mut existing_vec = existing_list;
+            for (idx, s) in existing_vec.iter().enumerate() {
+                existing_by_nisn.insert(s.nisn.clone(), idx);
+                existing_by_nis.insert(s.nis.clone(), idx);
+            }
+
+            let mut imported = 0usize;
+            let mut updated = 0usize;
+            let mut skipped = 0usize;
+            let mut promoted = 0usize;
+            let mut retained = 0usize;
+            let mut transferred = 0usize;
+            let mut graduated = 0usize;
+            let mut created_classes = Vec::new();
+            let mut errors = Vec::new();
+            let mut transitions = Vec::new();
+            let mut seen_student_ids = HashSet::new();
+            let mut recent_names = Vec::new();
+
+            let pick_cell = |row: &HashMap<String, ImportCell>, keys: &[&str]| -> ImportCell {
+                for k in keys {
+                    if let Some(cell) = row.get(*k) {
+                        if !cell.is_empty() {
+                            return cell.clone();
+                        }
+                    }
+                }
+                ImportCell::Empty
+            };
+
+            for (i, row) in rows.iter().enumerate() {
+                let row_num = i + 2;
+                let nis = pick_cell(row, &["NIS", "NO_INDUK"]).to_trimmed_string();
+                let nisn = pick_cell(row, &["NISN"]).to_trimmed_string();
+                let nama = pick_cell(row, &["NAMA", "NAMA_LENGKAP", "NAMA_SISWA"])
+                    .to_trimmed_string();
+                let nickname_raw =
+                    pick_cell(row, &["NICKNAME", "PANGGILAN", "NAMA_PANGGILAN"])
+                        .to_trimmed_string();
+                let kelas_raw =
+                    pick_cell(row, &["KELAS", "NAMA_KELAS", "ROMBEL"]).to_trimmed_string();
+                let tgl_cell = pick_cell(row, &["TANGGAL_LAHIR", "TGL_LAHIR", "LAHIR", "DOB"]);
+                let status_raw =
+                    pick_cell(row, &["STATUS", "STATUS_SISWA"]).to_trimmed_string();
+                let wa_raw = pick_cell(
+                    row,
+                    &["WA_ORTU", "NO_WA", "WHATSAPP", "HP_ORTU", "NO_HP"],
+                )
+                .to_trimmed_string();
+
+                if nis.is_empty() && nisn.is_empty() && nama.is_empty() {
+                    continue;
+                }
+                if nis.is_empty() || nisn.is_empty() || nama.is_empty() || kelas_raw.is_empty() {
+                    skipped += 1;
+                    errors.push(format!(
+                        "Baris {row_num}: Kolom NIS, NISN, Nama, dan Kelas wajib diisi."
+                    ));
+                    continue;
+                }
+
+                let Some(tanggal_lahir) = normalize_excel_birth_date(&tgl_cell) else {
+                    skipped += 1;
+                    errors.push(format!(
+                        "Baris {row_num} ({nama}): Tanggal lahir \"{}\" tidak valid (gunakan YYYY-MM-DD atau DD/MM/YYYY).",
+                        tgl_cell.to_trimmed_string()
+                    ));
+                    continue;
+                };
+
+                let (tingkat, jurusan_kode, kelas_clean) = parse_kelas_hierarchy(&kelas_raw);
+                let kelas_id = if let Some(k) = kelas_list
+                    .iter()
+                    .find(|k| k.nama.eq_ignore_ascii_case(&kelas_clean))
+                {
+                    k.id
+                } else {
+                    let jur_id = if let Some(j) = jurusans
+                        .iter()
+                        .find(|j| j.kode.eq_ignore_ascii_case(&jurusan_kode))
+                    {
+                        j.id
+                    } else {
+                        let new_j = JurusanRecord {
+                            id: next_jur_id,
+                            kode: jurusan_kode.clone(),
+                            nama: format!("Jurusan {jurusan_kode}"),
+                        };
+                        next_jur_id += 1;
+                        tx.execute(
+                            "INSERT INTO jurusans (id, kode, nama) VALUES (?1, ?2, ?3)",
+                            params![new_j.id, new_j.kode, new_j.nama],
+                        )?;
+                        let jid = new_j.id;
+                        jurusans.push(new_j);
+                        jid
+                    };
+
+                    let new_k = KelasRecord {
+                        id: next_kelas_id,
+                        jurusan_id: jur_id,
+                        tingkat: tingkat.clone(),
+                        nama: kelas_clean.clone(),
+                        shift: "PAGI".to_string(),
+                    };
+                    next_kelas_id += 1;
+                    tx.execute(
+                        "INSERT INTO kelas (id, jurusan_id, tingkat, nama, shift) VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![new_k.id, new_k.jurusan_id, new_k.tingkat, new_k.nama, new_k.shift],
+                    )?;
+                    let kid = new_k.id;
+                    created_classes.push(new_k.nama.clone());
+                    kelas_list.push(new_k);
+                    kid
+                };
+
+                let wa_ortu = normalize_wa_phone(&wa_raw);
+                let status = normalize_student_status(&status_raw).to_string();
+                let nickname = if nickname_raw.is_empty() {
+                    nama.split(' ').next().unwrap_or(&nama).to_string()
+                } else {
+                    nickname_raw
+                };
+
+                let found_idx = existing_by_nisn
+                    .get(&nisn)
+                    .copied()
+                    .or_else(|| existing_by_nis.get(&nis).copied());
+
+                if let Some(idx) = found_idx {
+                    let ex_id = existing_vec[idx].id;
+                    let ex_old_kelas_id = existing_vec[idx].kelas_id;
+                    let ex_old_wa = existing_vec[idx].wa_ortu.clone();
+                    seen_student_ids.insert(ex_id);
+
+                    if update_existing {
+                        let old_kelas_nama = kelas_list
+                            .iter()
+                            .find(|k| k.id == ex_old_kelas_id)
+                            .map(|k| k.nama.clone())
+                            .unwrap_or_else(|| "-".to_string());
+                        let transition = classify_academic_transition(
+                            Some(&old_kelas_nama),
+                            &kelas_clean,
+                            &status,
+                        );
+                        match transition {
+                            "NAIK_KELAS" => promoted += 1,
+                            "TINGGAL_KELAS" => retained += 1,
+                            "PINDAH_KELAS" => transferred += 1,
+                            "LULUS" => graduated += 1,
+                            _ => {}
+                        }
+                        if transitions.len() < 100 {
+                            transitions.push(AcademicTransitionItem {
+                                nisn: nisn.clone(),
+                                nama: nama.clone(),
+                                old_kelas: old_kelas_nama,
+                                new_kelas: if status == "LULUS" {
+                                    "LULUS".to_string()
+                                } else {
+                                    kelas_clean.clone()
+                                },
+                                transition: transition.to_string(),
+                            });
+                        }
+
+                        let final_wa = if wa_ortu.is_empty() {
+                            ex_old_wa
+                        } else {
+                            wa_ortu
+                        };
+                        tx.execute(
+                            "UPDATE students
+                             SET nis = ?1, nisn = ?2, nama = ?3, nickname = ?4,
+                                 kelas_id = ?5, tanggal_lahir = ?6, status = ?7, wa_ortu = ?8
+                             WHERE id = ?9",
+                            params![
+                                nis,
+                                nisn,
+                                nama,
+                                nickname,
+                                kelas_id,
+                                tanggal_lahir,
+                                status,
+                                final_wa,
+                                ex_id
+                            ],
+                        )?;
+                        existing_vec[idx].nis = nis.clone();
+                        existing_vec[idx].nisn = nisn.clone();
+                        existing_vec[idx].nama = nama.clone();
+                        existing_vec[idx].kelas_id = kelas_id;
+                        existing_vec[idx].status = status;
+                        existing_vec[idx].wa_ortu = final_wa;
+                        existing_by_nisn.insert(nisn, idx);
+                        existing_by_nis.insert(nis, idx);
+                        recent_names.push(nickname);
+                        updated += 1;
+                    } else {
+                        skipped += 1;
+                        errors.push(format!(
+                            "Baris {row_num} ({nama}): NISN {nisn} / NIS {nis} sudah terdaftar."
+                        ));
+                    }
+                    continue;
+                }
+
+                let new_id = next_student_id;
+                next_student_id += 1;
+                seen_student_ids.insert(new_id);
+                let created_at = Utc::now().to_rfc3339();
+                tx.execute(
+                    "INSERT INTO students (
+                        id, nis, nisn, nama, nickname, kelas_id, tanggal_lahir, status,
+                        embedding, embedding_quality_score, embedding_updated_at, foto_ref, wa_ortu, created_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, 0, NULL, NULL, ?9, ?10)",
+                    params![
+                        new_id,
+                        nis,
+                        nisn,
+                        nama,
+                        nickname,
+                        kelas_id,
+                        tanggal_lahir,
+                        status,
+                        wa_ortu,
+                        created_at
+                    ],
+                )?;
+
+                let new_idx = existing_vec.len();
+                existing_vec.push(ExistingStu {
+                    id: new_id,
+                    nis: nis.clone(),
+                    nisn: nisn.clone(),
+                    nama: nama.clone(),
+                    kelas_id,
+                    status,
+                    wa_ortu,
+                });
+                existing_by_nisn.insert(nisn, new_idx);
+                existing_by_nis.insert(nis, new_idx);
+                recent_names.push(nickname);
+                imported += 1;
+            }
+
+            if update_existing && mark_missing_graduated {
+                for s in &existing_vec {
+                    if seen_student_ids.contains(&s.id) || s.status == "LULUS" {
+                        continue;
+                    }
+                    if let Some(old_k) = kelas_list.iter().find(|k| k.id == s.kelas_id) {
+                        if old_k.tingkat == "XII" || old_k.tingkat == "XIII" {
+                            tx.execute(
+                                "UPDATE students SET status = 'LULUS' WHERE id = ?1",
+                                params![s.id],
+                            )?;
+                            graduated += 1;
+                            if transitions.len() < 100 {
+                                transitions.push(AcademicTransitionItem {
+                                    nisn: s.nisn.clone(),
+                                    nama: s.nama.clone(),
+                                    old_kelas: old_k.nama.clone(),
+                                    new_kelas: "LULUS (Alumni)".to_string(),
+                                    transition: "LULUS".to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            let has_changes =
+                imported > 0 || updated > 0 || graduated > 0 || !created_classes.is_empty();
+            if has_changes {
+                tx.commit()?;
+            }
+
+            let start_slice = recent_names.len().saturating_sub(50);
+            ImportExcelSummary {
+                ok: true,
+                total: rows.len(),
+                imported,
+                updated,
+                skipped,
+                promoted,
+                retained,
+                transferred,
+                graduated,
+                created_classes,
+                transitions,
+                errors,
+                has_changes,
+                recent_names: recent_names[start_slice..].to_vec(),
+            }
+        };
+
+        if summary.has_changes {
+            self.bump_version();
+        }
+        Ok(summary)
+    }
+
+    pub fn read_bootstrap_json(&self, data_dir: &Path) -> Result<Value> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+
+        let users: Vec<Value> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, name, email, role, is_active FROM users ORDER BY id ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(json!({
+                        "id": r.get::<_, i64>(0)?,
+                        "name": r.get::<_, String>(1)?,
+                        "email": r.get::<_, String>(2)?,
+                        "role": r.get::<_, String>(3)?,
+                        "is_active": r.get::<_, i64>(4)? != 0,
+                    }))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+
+        let jurusans = read_jurusans_conn(&conn)?;
+        let kelas = read_kelas_conn(&conn)?;
+
+        let students: Vec<Value> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, nis, nisn, nama, nickname, kelas_id, tanggal_lahir, status,
+                        (embedding IS NOT NULL AND length(embedding) >= 4) AS has_emb,
+                        embedding_quality_score, embedding_updated_at, foto_ref, wa_ortu, created_at
+                 FROM students ORDER BY id ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let has_emb: bool = r.get::<_, i64>(8)? != 0;
+                    let emb_val = if has_emb { json!([1]) } else { Value::Null };
+                    Ok(json!({
+                        "id": r.get::<_, i64>(0)?,
+                        "nis": r.get::<_, String>(1)?,
+                        "nisn": r.get::<_, String>(2)?,
+                        "nama": r.get::<_, String>(3)?,
+                        "nickname": r.get::<_, String>(4)?,
+                        "kelas_id": r.get::<_, i64>(5)?,
+                        "tanggal_lahir": r.get::<_, String>(6)?,
+                        "status": r.get::<_, String>(7)?,
+                        "embedding": emb_val,
+                        "embedding_quality_score": r.get::<_, f64>(9)?,
+                        "embedding_updated_at": r.get::<_, Option<String>>(10)?,
+                        "foto_ref": r.get::<_, Option<String>>(11)?,
+                        "wa_ortu": r.get::<_, String>(12)?,
+                        "created_at": r.get::<_, String>(13)?,
+                    }))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+
+        let gates: Vec<Value> = {
+            let mut stmt =
+                conn.prepare("SELECT id, nama_gerbang, lokasi, tipe FROM gates ORDER BY id ASC")?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(json!({
+                        "id": r.get::<_, i64>(0)?,
+                        "nama_gerbang": r.get::<_, String>(1)?,
+                        "lokasi": r.get::<_, String>(2)?,
+                        "tipe": r.get::<_, String>(3)?,
+                    }))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+
+        let cameras: Vec<Value> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, nama_kamera, gate_id, rtsp_url, resolusi, fps, aktif, status,
+                        last_error, last_online_at, min_face_size, max_face_size, capture_max_width
+                 FROM cameras ORDER BY id ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(json!({
+                        "id": r.get::<_, i64>(0)?,
+                        "nama_kamera": r.get::<_, String>(1)?,
+                        "gate_id": r.get::<_, i64>(2)?,
+                        "rtsp_url": r.get::<_, String>(3)?,
+                        "resolusi": r.get::<_, String>(4)?,
+                        "fps": r.get::<_, i64>(5)?,
+                        "aktif": r.get::<_, i64>(6)? != 0,
+                        "status": r.get::<_, String>(7)?,
+                        "last_error": r.get::<_, Option<String>>(8)?,
+                        "last_online_at": r.get::<_, Option<String>>(9)?,
+                        "min_face_size": r.get::<_, Option<i64>>(10)?,
+                        "max_face_size": r.get::<_, Option<i64>>(11)?,
+                        "capture_max_width": r.get::<_, Option<i64>>(12)?,
+                    }))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+
+        let schedules: Vec<Value> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, jurusan_id, hari, jam_masuk_mulai, jam_masuk_selesai,
+                        jam_keluar_mulai, jam_keluar_selesai, toleransi_terlambat_menit
+                 FROM schedules ORDER BY id ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(json!({
+                        "id": r.get::<_, i64>(0)?,
+                        "jurusan_id": r.get::<_, Option<i64>>(1)?,
+                        "hari": r.get::<_, i64>(2)?,
+                        "jam_masuk_mulai": r.get::<_, String>(3)?,
+                        "jam_masuk_selesai": r.get::<_, String>(4)?,
+                        "jam_keluar_mulai": r.get::<_, String>(5)?,
+                        "jam_keluar_selesai": r.get::<_, String>(6)?,
+                        "toleransi_terlambat_menit": r.get::<_, i64>(7)?,
+                    }))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+
+        let kelas_overrides: Vec<Value> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, kelas_id, hari, jam_masuk_mulai, jam_masuk_selesai,
+                        jam_keluar_mulai, jam_keluar_selesai, alasan
+                 FROM kelas_overrides ORDER BY id ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(json!({
+                        "id": r.get::<_, i64>(0)?,
+                        "kelas_id": r.get::<_, i64>(1)?,
+                        "hari": r.get::<_, i64>(2)?,
+                        "jam_masuk_mulai": r.get::<_, String>(3)?,
+                        "jam_masuk_selesai": r.get::<_, String>(4)?,
+                        "jam_keluar_mulai": r.get::<_, String>(5)?,
+                        "jam_keluar_selesai": r.get::<_, String>(6)?,
+                        "alasan": r.get::<_, String>(7)?,
+                    }))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+
+        let schedule_exceptions: Vec<Value> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, tanggal, scope, ref_id, tipe, catatan, jam_masuk_override, jam_keluar_override
+                 FROM schedule_exceptions ORDER BY id ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(json!({
+                        "id": r.get::<_, i64>(0)?,
+                        "tanggal": r.get::<_, String>(1)?,
+                        "scope": r.get::<_, String>(2)?,
+                        "ref_id": r.get::<_, Option<i64>>(3)?,
+                        "tipe": r.get::<_, String>(4)?,
+                        "catatan": r.get::<_, String>(5)?,
+                        "jam_masuk_override": r.get::<_, Option<String>>(6)?,
+                        "jam_keluar_override": r.get::<_, Option<String>>(7)?,
+                    }))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+
+        let attendance_logs: Vec<Value> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, student_id, gate_id, camera_id, timestamp, tipe, status,
+                        is_manual_override, similarity_score, snapshot_path
+                 FROM attendance_logs ORDER BY timestamp DESC, id DESC LIMIT 3000",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let sim: Option<f64> = r.get(8)?;
+                    let mut obj = Map::new();
+                    obj.insert("id".into(), json!(r.get::<_, i64>(0)?));
+                    obj.insert("student_id".into(), json!(r.get::<_, i64>(1)?));
+                    obj.insert("gate_id".into(), json!(r.get::<_, i64>(2)?));
+                    obj.insert("camera_id".into(), json!(r.get::<_, i64>(3)?));
+                    obj.insert("timestamp".into(), json!(r.get::<_, String>(4)?));
+                    obj.insert("tipe".into(), json!(r.get::<_, String>(5)?));
+                    obj.insert("status".into(), json!(r.get::<_, String>(6)?));
+                    obj.insert("is_manual_override".into(), json!(r.get::<_, i64>(7)? != 0));
+                    if let Some(s) = sim {
+                        obj.insert("similarity_score".into(), json!(s));
+                    }
+                    obj.insert("snapshot_path".into(), json!(r.get::<_, Option<String>>(9)?));
+                    Ok(Value::Object(obj))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+
+        let cutoff_daily = (Utc::now() - chrono::Duration::days(DAILY_WINDOW_DAYS))
+            .format("%Y-%m-%d")
+            .to_string();
+        let daily_attendance: Vec<Value> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, student_id, tanggal, jam_masuk, jam_keluar, status,
+                        manual_override_by, manual_override_at, catatan
+                 FROM daily_attendance WHERE tanggal >= ?1 ORDER BY tanggal DESC, id DESC",
+            )?;
+            let rows = stmt
+                .query_map(params![cutoff_daily], |r| {
+                    Ok(json!({
+                        "id": r.get::<_, i64>(0)?,
+                        "student_id": r.get::<_, i64>(1)?,
+                        "tanggal": r.get::<_, String>(2)?,
+                        "jam_masuk": r.get::<_, Option<String>>(3)?,
+                        "jam_keluar": r.get::<_, Option<String>>(4)?,
+                        "status": r.get::<_, String>(5)?,
+                        "manual_override_by": r.get::<_, Option<i64>>(6)?,
+                        "manual_override_at": r.get::<_, Option<String>>(7)?,
+                        "catatan": r.get::<_, Option<String>>(8)?,
+                    }))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+
+        let anonymous_clusters: Vec<Value> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, hit_count, distinct_days, first_seen, last_seen,
+                        best_snapshot_path, best_quality_score, hit_snapshots_json,
+                        status, named_student_id, last_camera_id
+                 FROM anonymous_clusters ORDER BY last_seen DESC, id DESC",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let best_snap: String = r.get(5)?;
+                    let best_q: f64 = r.get(6)?;
+                    let last_seen: String = r.get(4)?;
+                    let last_cam: Option<i64> = r.get(10)?;
+                    let hit_raw: String = r.get(7)?;
+                    let mut hit_snaps: Vec<Value> = serde_json::from_str::<Vec<Value>>(&hit_raw)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|mut item| {
+                            if let Some(map) = item.as_object_mut() {
+                                let has_emb = map
+                                    .get("has_embedding")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false)
+                                    || map
+                                        .get("embedding")
+                                        .and_then(|v| v.as_array())
+                                        .is_some_and(|a| !a.is_empty());
+                                map.remove("embedding");
+                                map.insert("has_embedding".into(), json!(has_emb));
+                            }
+                            item
+                        })
+                        .collect();
+                    if hit_snaps.is_empty() && !best_snap.is_empty() {
+                        hit_snaps.push(json!({
+                            "snapshot_path": best_snap,
+                            "quality_score": best_q,
+                            "similarity": 1,
+                            "camera_id": last_cam,
+                            "detected_at": last_seen,
+                            "has_embedding": false,
+                        }));
+                    }
+                    Ok(json!({
+                        "id": r.get::<_, i64>(0)?,
+                        "centroid": [],
+                        "hit_count": r.get::<_, i64>(1)?,
+                        "distinct_days": r.get::<_, i64>(2)?,
+                        "first_seen": r.get::<_, String>(3)?,
+                        "last_seen": last_seen,
+                        "best_snapshot_path": best_snap,
+                        "best_quality_score": best_q,
+                        "best_embedding": [],
+                        "hit_snapshots": hit_snaps,
+                        "status": r.get::<_, String>(8)?,
+                        "named_student_id": r.get::<_, Option<i64>>(9)?,
+                        "last_camera_id": last_cam,
+                    }))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+
+        let visitors: Vec<Value> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, nama, kategori, snapshot_path, catatan, created_at FROM visitors ORDER BY id DESC",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(json!({
+                        "id": r.get::<_, i64>(0)?,
+                        "nama": r.get::<_, String>(1)?,
+                        "kategori": r.get::<_, String>(2)?,
+                        "snapshot_path": r.get::<_, String>(3)?,
+                        "catatan": r.get::<_, String>(4)?,
+                        "created_at": r.get::<_, String>(5)?,
+                    }))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+
+        let face_update_history: Vec<Value> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, student_id, version, quality_score, snapshot_path, created_at,
+                        approved_by, approved_at, is_canonical
+                 FROM face_update_history ORDER BY id ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(json!({
+                        "id": r.get::<_, i64>(0)?,
+                        "student_id": r.get::<_, i64>(1)?,
+                        "version": r.get::<_, i64>(2)?,
+                        "embedding": [],
+                        "quality_score": r.get::<_, f64>(3)?,
+                        "snapshot_path": r.get::<_, String>(4)?,
+                        "created_at": r.get::<_, String>(5)?,
+                        "approved_by": r.get::<_, Option<i64>>(6)?,
+                        "approved_at": r.get::<_, Option<String>>(7)?,
+                        "is_canonical": r.get::<_, i64>(8)? != 0,
+                    }))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+
+        let face_update_reviews: Vec<Value> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, student_id, month, year, candidate_snapshots_json,
+                        current_quality, best_new_quality, status, reviewed_by, reviewed_at
+                 FROM face_update_reviews ORDER BY id DESC",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let cand_raw: String = r.get(4)?;
+                    let cands: Value = serde_json::from_str(&cand_raw).unwrap_or_else(|_| json!([]));
+                    Ok(json!({
+                        "id": r.get::<_, i64>(0)?,
+                        "student_id": r.get::<_, i64>(1)?,
+                        "month": r.get::<_, i64>(2)?,
+                        "year": r.get::<_, i64>(3)?,
+                        "candidate_snapshots": cands,
+                        "current_quality": r.get::<_, f64>(5)?,
+                        "best_new_quality": r.get::<_, f64>(6)?,
+                        "status": r.get::<_, String>(7)?,
+                        "reviewed_by": r.get::<_, Option<i64>>(8)?,
+                        "reviewed_at": r.get::<_, Option<String>>(9)?,
+                    }))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+
+        let wa_queue: Vec<Value> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, student_id, phone, payload_json, status, retry_count, scheduled_at, sent_at, error_msg
+                 FROM wa_queue ORDER BY id DESC LIMIT 2000",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let payload_raw: String = r.get(3)?;
+                    let payload: Value =
+                        serde_json::from_str(&payload_raw).unwrap_or_else(|_| json!({}));
+                    Ok(json!({
+                        "id": r.get::<_, i64>(0)?,
+                        "student_id": r.get::<_, Option<i64>>(1)?,
+                        "phone": r.get::<_, String>(2)?,
+                        "payload": payload,
+                        "status": r.get::<_, String>(4)?,
+                        "retry_count": r.get::<_, i64>(5)?,
+                        "scheduled_at": r.get::<_, String>(6)?,
+                        "sent_at": r.get::<_, Option<String>>(7)?,
+                        "error_msg": r.get::<_, Option<String>>(8)?,
+                    }))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+
+        let wa_accounts: Vec<Value> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, provider, label, phone_number, api_key, status, daily_count,
+                        hourly_count, last_reset_at, created_at, qr_connected, gateway_account_id, last_error
+                 FROM wa_accounts ORDER BY id ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let raw_prov: String = r.get(1)?;
+                    Ok(json!({
+                        "id": r.get::<_, i64>(0)?,
+                        "provider": normalize_wa_provider(&raw_prov),
+                        "label": r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                        "phone_number": r.get::<_, String>(3)?,
+                        "api_key": r.get::<_, String>(4)?,
+                        "status": r.get::<_, String>(5)?,
+                        "daily_count": r.get::<_, i64>(6)?,
+                        "hourly_count": r.get::<_, i64>(7)?,
+                        "last_reset_at": r.get::<_, String>(8)?,
+                        "created_at": r.get::<_, String>(9)?,
+                        "qr_connected": r.get::<_, i64>(10)? != 0,
+                        "gateway_account_id": r.get::<_, Option<i64>>(11)?,
+                        "last_error": r.get::<_, Option<String>>(12)?,
+                    }))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+
+        let wa_templates: Vec<Value> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, code, name, template_text, is_active FROM wa_templates ORDER BY id ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(json!({
+                        "id": r.get::<_, i64>(0)?,
+                        "code": r.get::<_, String>(1)?,
+                        "name": r.get::<_, String>(2)?,
+                        "template_text": r.get::<_, String>(3)?,
+                        "is_active": r.get::<_, i64>(4)? != 0,
+                    }))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+
+        let notifications: Vec<Value> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, user_id, role_target, type, title, message, is_read, created_at
+                 FROM notifications ORDER BY id DESC LIMIT 500",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(json!({
+                        "id": r.get::<_, i64>(0)?,
+                        "user_id": r.get::<_, Option<i64>>(1)?,
+                        "role_target": r.get::<_, String>(2)?,
+                        "type": r.get::<_, String>(3)?,
+                        "title": r.get::<_, String>(4)?,
+                        "message": r.get::<_, String>(5)?,
+                        "is_read": r.get::<_, i64>(6)? != 0,
+                        "created_at": r.get::<_, String>(7)?,
+                    }))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+
+        let guest_access_logs: Vec<Value> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, ip, timestamp, success, nisn_attempted
+                 FROM guest_access_logs ORDER BY id DESC LIMIT 1000",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(json!({
+                        "id": r.get::<_, i64>(0)?,
+                        "ip": r.get::<_, String>(1)?,
+                        "timestamp": r.get::<_, String>(2)?,
+                        "success": r.get::<_, i64>(3)? != 0,
+                        "nisn_attempted": r.get::<_, String>(4)?,
+                    }))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+
+        let settings_row: Option<String> = conn
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = 'app_settings'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let settings = merge_and_normalize_settings(settings_row.as_deref());
+        let disk_bytes = compute_dir_bytes(data_dir);
+
+        Ok(json!({
+            "users": users,
+            "jurusans": jurusans,
+            "kelas": kelas,
+            "students": students,
+            "gates": gates,
+            "cameras": cameras,
+            "schedules": schedules,
+            "kelas_overrides": kelas_overrides,
+            "schedule_exceptions": schedule_exceptions,
+            "attendance_logs": attendance_logs,
+            "daily_attendance": daily_attendance,
+            "anonymous_clusters": anonymous_clusters,
+            "visitors": visitors,
+            "face_update_history": face_update_history,
+            "face_update_reviews": face_update_reviews,
+            "wa_queue": wa_queue,
+            "wa_accounts": wa_accounts,
+            "wa_templates": wa_templates,
+            "notifications": notifications,
+            "guest_access_logs": guest_access_logs,
+            "settings": settings,
+            "storage_bytes_simulated": disk_bytes,
+        }))
+    }
+}
+
+fn read_jurusans_conn(conn: &Connection) -> Result<Vec<JurusanRecord>> {
+    let mut stmt = conn.prepare("SELECT id, kode, nama FROM jurusans ORDER BY id ASC")?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(JurusanRecord {
+                id: r.get(0)?,
+                kode: r.get(1)?,
+                nama: r.get(2)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+fn read_kelas_conn(conn: &Connection) -> Result<Vec<KelasRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, jurusan_id, tingkat, nama, shift FROM kelas ORDER BY id ASC",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(KelasRecord {
+                id: r.get(0)?,
+                jurusan_id: r.get(1)?,
+                tingkat: r.get(2)?,
+                nama: r.get(3)?,
+                shift: r.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+fn read_student_by_id_tx(conn: &Connection, id: i64) -> Result<Option<StudentRecord>> {
+    conn.query_row(
+        "SELECT id, nis, nisn, nama, nickname, kelas_id, tanggal_lahir, status,
+                embedding, embedding_quality_score, embedding_updated_at, foto_ref, wa_ortu, created_at
+         FROM students WHERE id = ?1",
+        params![id],
+        |r| {
+            let blob: Option<Vec<u8>> = r.get(8)?;
+            let embedding = blob.and_then(|b| decode_embedding_blob(&b));
+            Ok(StudentRecord {
+                id: r.get(0)?,
+                nis: r.get(1)?,
+                nisn: r.get(2)?,
+                nama: r.get(3)?,
+                nickname: r.get(4)?,
+                kelas_id: r.get(5)?,
+                tanggal_lahir: r.get(6)?,
+                status: r.get(7)?,
+                embedding,
+                embedding_quality_score: r.get(9)?,
+                embedding_updated_at: r.get(10)?,
+                foto_ref: r.get(11)?,
+                wa_ortu: r.get(12)?,
+                created_at: r.get(13)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+fn decode_embedding_blob(raw: &[u8]) -> Option<Vec<f32>> {
+    if raw.len() < 4 || raw.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(raw.len() / 4);
+    for chunk in raw.chunks_exact(4) {
+        let f = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let rounded = (f * 100000.0).round() / 100000.0;
+        out.push(rounded);
+    }
+    Some(out)
+}
+
+fn ensure_initial_seed(conn: &Connection) -> Result<()> {
+    let seeded: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM app_state WHERE key = 'initial_seed_v1'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if seeded.is_some() {
+        return Ok(());
+    }
+
+    let jur_count: i64 = conn.query_row("SELECT COUNT(*) FROM jurusans", [], |r| r.get(0))?;
+    let sched_count: i64 = conn.query_row("SELECT COUNT(*) FROM schedules", [], |r| r.get(0))?;
+    let tpl_count: i64 = conn.query_row("SELECT COUNT(*) FROM wa_templates", [], |r| r.get(0))?;
+
+    if jur_count == 0 && sched_count == 0 && tpl_count == 0 {
+        conn.execute_batch(
+            r#"
+            INSERT OR IGNORE INTO jurusans (id, kode, nama) VALUES
+              (1, 'TKJ', 'Teknik Komputer & Jaringan'),
+              (2, 'RPL', 'Rekayasa Perangkat Lunak'),
+              (3, 'MM', 'Multimedia & DKV');
+
+            INSERT OR IGNORE INTO kelas (id, jurusan_id, tingkat, nama, shift) VALUES
+              (1, 1, 'X', 'X TKJ 1', 'PAGI'),
+              (2, 2, 'XI', 'XI RPL 1', 'PAGI'),
+              (3, 2, 'XI', 'XI RPL 2', 'SIANG'),
+              (4, 3, 'XII', 'XII MM 1', 'PAGI');
+
+            INSERT OR IGNORE INTO gates (id, nama_gerbang, lokasi, tipe) VALUES
+              (1, 'Gerbang Utama', 'Pos Satpam Depan', 'BOTH'),
+              (2, 'Gerbang Bengkel Utara', 'Gedung Praktik TKJ/RPL', 'MASUK');
+
+            INSERT OR IGNORE INTO schedules (id, jurusan_id, hari, jam_masuk_mulai, jam_masuk_selesai, jam_keluar_mulai, jam_keluar_selesai, toleransi_terlambat_menit) VALUES
+              (1, NULL, 1, '06:00:00', '07:15:00', '15:00:00', '17:00:00', 5),
+              (2, NULL, 2, '06:00:00', '07:15:00', '15:00:00', '17:00:00', 5),
+              (3, NULL, 3, '06:00:00', '07:15:00', '15:00:00', '17:00:00', 5),
+              (4, NULL, 4, '06:00:00', '07:15:00', '15:00:00', '17:00:00', 5),
+              (5, NULL, 5, '06:00:00', '07:15:00', '15:00:00', '17:00:00', 5),
+              (6, NULL, 6, '06:00:00', '07:15:00', '12:00:00', '14:00:00', 5);
+
+            INSERT OR IGNORE INTO wa_templates (id, code, name, template_text, is_active) VALUES
+              (1, 'TPL_1', 'Variasi 1 - Formal', 'Yth. Bapak/Ibu Wali Murid dari {nama} ({kelas}), absensi tanggal {tanggal}: Masuk {jam_masuk}, Keluar {jam_keluar}, Status: *{status}*.', 1),
+              (2, 'TPL_2', 'Variasi 2 - Sore', 'Selamat sore Bapak/Ibu, laporan kehadiran {nama} ({kelas}) tgl {tanggal}. Masuk: {jam_masuk} | Pulang: {jam_keluar} | Status: *{status}*.', 1),
+              (3, 'TPL_3', 'Variasi 3 - Ringkas', 'Info Absensi SMK: Ananda {nama} ({kelas}) tercatat pada {tanggal} dengan status *{status}* (Masuk: {jam_masuk}, Keluar: {jam_keluar}).', 1),
+              (4, 'TPL_4', 'Variasi 4 - Ramah', 'Halo Bapak/Ibu Orang Tua {nama}, rekap kehadiran hari ini ({tanggal}) kelas {kelas}: Masuk {jam_masuk}, Pulang {jam_keluar}, Status: *{status}*.', 1),
+              (5, 'TPL_5', 'Variasi 5 - Harian', 'Laporan Harian Sekolah ({tanggal}): Nama {nama}, Kelas {kelas}, Datang {jam_masuk}, Pulang {jam_keluar}. Status: *{status}*.', 1),
+              (6, 'TPL_6', 'Variasi 6 - Notifikasi', 'Pemberitahuan Kehadiran Siswa: {nama} ({kelas}) tanggal {tanggal}. Datang: {jam_masuk}, Pulang: {jam_keluar}. Status akhir: *{status}*.', 1),
+              (7, 'TPL_7', 'Variasi 7 - Salam', 'Salam sejahtera Wali Murid {nama} ({kelas}). Catatan absensi {tanggal}: Masuk {jam_masuk}, Keluar {jam_keluar}, Status *{status}*.', 1),
+              (8, 'TPL_8', 'Variasi 8 - Gerbang', 'Catatan Gerbang Sekolah ({tanggal}): {nama} - {kelas}. Masuk: {jam_masuk}, Keluar: {jam_keluar}. Keterangan: *{status}*.', 1),
+              (9, 'TPL_9', 'Variasi 9 - Rekap', 'Rekapitulasi Kehadiran Ananda {nama} kelas {kelas} tgl {tanggal}: Masuk {jam_masuk}, Keluar {jam_keluar}, Status: *{status}*.', 1),
+              (10, 'TPL_10', 'Variasi 10 - Resmi', 'Informasi Orang Tua: Pada {tanggal}, siswa a.n. {nama} ({kelas}) berstatus *{status}* (Masuk: {jam_masuk}, Pulang: {jam_keluar}).', 1);
+            "#,
+        )?;
+        let existing_settings: Option<String> = conn
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = 'app_settings'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if existing_settings.is_none() {
+            conn.execute(
+                "INSERT INTO settings (key, value_json) VALUES ('app_settings', ?1)",
+                params![serde_json::to_string(&default_settings_json())?],
+            )?;
+        }
+    }
+
+    conn.execute(
+        "INSERT INTO app_state (key, value_json, updated_at) VALUES ('initial_seed_v1', '\"done\"', ?1)
+         ON CONFLICT(key) DO NOTHING",
+        params![Utc::now().to_rfc3339()],
+    )?;
+    Ok(())
+}
+
+pub fn default_settings_json() -> Value {
+    json!({
+        "school_name": "SMK Negeri Unggulan",
+        "threshold_confidence": 0.60,
+        "threshold_recognition": 0.70,
+        "threshold_clustering": 0.70,
+        "match_margin_min": 0.08,
+        "vote_threshold": 0.65,
+        "vote_window_sec": 10,
+        "adaptive_threshold_enabled": true,
+        "threshold_high_quality": 0.60,
+        "threshold_mid_quality": 0.75,
+        "min_face_size": 320,
+        "max_face_size": 0,
+        "blur_threshold": 100,
+        "max_yaw_deg": 30,
+        "max_pitch_deg": 25,
+        "debug_detection": false,
+        "min_snapshot_quality": 0.70,
+        "capture_max_width": 1920,
+        "capture_jpeg_quality": 92,
+        "cluster_ready_hits": 5,
+        "cluster_ready_days": 1,
+        "cluster_sighting_interval_min": 30,
+        "cluster_archive_days": 90,
+        "cluster_delete_days": 180,
+        "weight_confidence": 0.30,
+        "weight_size": 0.25,
+        "weight_sharpness": 0.25,
+        "weight_frontal": 0.20,
+        "cutoff_keluar": "18:00:00",
+        "wa_provider": "WA_WEB",
+        "wa_api_key": "",
+        "wa_phone_number_id": "",
+        "wa_delay_after_pulang_menit": 60,
+        "wa_auto_dispatch_enabled": true,
+        "tts_mode": "AUTO_ADAPTIVE",
+        "tts_max_age_sec": 3,
+        "tts_burst_threshold": 3,
+        "face_maintenance_target": 0.80,
+        "auto_backup_enabled": true,
+        "backup_retention_count": 2,
+        "auto_reembed_enabled": true,
+        "last_nightly_reembed_date": null,
+        "last_nightly_reembed_summary": null,
+        "production_mode": true,
+    })
+}
+
+fn clamp_f64_2(v: Option<&Value>, min: f64, max: f64, default: f64) -> f64 {
+    let Some(num) = v.and_then(|x| x.as_f64()).filter(|n| n.is_finite()) else {
+        return default;
+    };
+    let clamped = num.clamp(min, max);
+    (clamped * 100.0).round() / 100.0
+}
+
+fn clamp_i64(v: Option<&Value>, min: i64, max: i64, default: i64) -> i64 {
+    let Some(num) = v.and_then(|x| x.as_f64()).filter(|n| n.is_finite()) else {
+        return default;
+    };
+    (num.round() as i64).clamp(min, max)
+}
+
+fn normalize_wa_provider(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "META_CLOUD" => "META_CLOUD",
+        "FONNTE" => "FONNTE",
+        "WABLAS" => "WABLAS",
+        _ => "WA_WEB",
+    }
+}
+
+fn merge_and_normalize_settings(raw_json: Option<&str>) -> Value {
+    let mut base = default_settings_json();
+    if let Some(txt) = raw_json {
+        if let Ok(Value::Object(parsed)) = serde_json::from_str::<Value>(txt) {
+            if let Some(base_map) = base.as_object_mut() {
+                for (k, v) in parsed {
+                    base_map.insert(k, v);
+                }
+            }
+        }
+    }
+    if let Some(m) = base.as_object_mut() {
+        let tc = clamp_f64_2(m.get("threshold_confidence"), 0.35, 0.99, 0.60);
+        let mm = clamp_f64_2(m.get("match_margin_min"), 0.0, 0.5, 0.08);
+        let vt = clamp_f64_2(m.get("vote_threshold"), 0.3, 0.95, 0.65);
+        let vw = clamp_i64(m.get("vote_window_sec"), 2, 60, 10);
+        let thq = clamp_f64_2(m.get("threshold_high_quality"), 0.4, 0.95, 0.60);
+        let tmq = clamp_f64_2(m.get("threshold_mid_quality"), 0.4, 0.99, 0.75);
+        let blur = clamp_i64(m.get("blur_threshold"), 10, 2000, 100);
+        let yaw = clamp_i64(m.get("max_yaw_deg"), 5, 65, 30);
+        let pitch = clamp_i64(m.get("max_pitch_deg"), 5, 65, 25);
+        let msq = clamp_f64_2(m.get("min_snapshot_quality"), 0.7, 0.99, 0.7);
+        let min_fs = clamp_i64(m.get("min_face_size"), 16, 4096, 320);
+        let raw_max_fs = m
+            .get("max_face_size")
+            .and_then(|x| x.as_f64())
+            .filter(|n| n.is_finite())
+            .unwrap_or(0.0);
+        let max_fs = if raw_max_fs <= 0.0 {
+            0
+        } else {
+            (raw_max_fs.round() as i64).clamp(16, 4096).max(min_fs)
+        };
+        let raw_cw = m
+            .get("capture_max_width")
+            .and_then(|x| x.as_f64())
+            .filter(|n| n.is_finite())
+            .map(|n| n.round() as i64)
+            .unwrap_or(1920);
+        let cw = if raw_cw <= 0 {
+            0
+        } else {
+            let c = raw_cw.clamp(320, 7680);
+            if c % 2 == 0 { c } else { c - 1 }
+        };
+        let jq = clamp_i64(m.get("capture_jpeg_quality"), 50, 98, 92);
+        let prov = normalize_wa_provider(
+            m.get("wa_provider").and_then(|v| v.as_str()).unwrap_or("WA_WEB"),
+        );
+
+        m.insert("threshold_confidence".into(), json!(tc));
+        m.insert("match_margin_min".into(), json!(mm));
+        m.insert("vote_threshold".into(), json!(vt));
+        m.insert("vote_window_sec".into(), json!(vw));
+        m.insert("threshold_high_quality".into(), json!(thq));
+        m.insert("threshold_mid_quality".into(), json!(tmq));
+        m.insert("blur_threshold".into(), json!(blur));
+        m.insert("max_yaw_deg".into(), json!(yaw));
+        m.insert("max_pitch_deg".into(), json!(pitch));
+        m.insert("min_snapshot_quality".into(), json!(msq));
+        m.insert("min_face_size".into(), json!(min_fs));
+        m.insert("max_face_size".into(), json!(max_fs));
+        m.insert("capture_max_width".into(), json!(cw));
+        m.insert("capture_jpeg_quality".into(), json!(jq));
+        m.insert("wa_provider".into(), json!(prov));
+    }
+    base
+}
+
+fn compute_dir_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_dir() {
+                total = total.saturating_add(compute_dir_bytes(&path));
+            } else if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
 }
 
 fn ensure_column(conn: &Connection, table: &str, column: &str, ddl: &str) -> Result<()> {
@@ -595,10 +2257,14 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn test_schema_creation_and_session_lifecycle() {
+    fn test_schema_creation_seed_and_session_lifecycle() {
         let tmp = TempDir::new().unwrap();
         let db = DbPool::open(&tmp.path().join("absensi.sqlite")).unwrap();
         assert!(!db.has_active_admin_user().unwrap());
+
+        let (jurusans, kelas) = db.list_jurusans_and_kelas().unwrap();
+        assert_eq!(jurusans.len(), 3);
+        assert_eq!(kelas.len(), 4);
 
         let admin = db
             .initialize_setup(
@@ -620,5 +2286,11 @@ mod tests {
 
         db.delete_auth_session(&token).unwrap();
         assert_eq!(db.get_session_user_id(&token).unwrap(), None);
+
+        let boot = db.read_bootstrap_json(tmp.path()).unwrap();
+        assert_eq!(boot["users"].as_array().unwrap().len(), 1);
+        assert!(boot["users"][0].get("password_hash").is_none());
+        assert_eq!(boot["schedules"].as_array().unwrap().len(), 6);
+        assert_eq!(boot["wa_templates"].as_array().unwrap().len(), 10);
     }
 }

@@ -56,7 +56,7 @@ struct ChangePasswordReq {
     new_password: Option<String>,
 }
 
-fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
+pub(crate) fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({ "error": message.into() }))).into_response()
 }
 
@@ -122,6 +122,28 @@ fn resolve_authenticated_user(state: &AppState, headers: &HeaderMap) -> Option<(
     Some((UserPublic::from(&user), token))
 }
 
+pub(crate) fn require_auth(
+    state: &AppState,
+    headers: &HeaderMap,
+    allowed_roles: Option<&[&str]>,
+) -> Result<UserPublic, Response> {
+    let Some((user, _token)) = resolve_authenticated_user(state, headers) else {
+        return Err(json_error(
+            StatusCode::UNAUTHORIZED,
+            "Sesi login diperlukan. Silakan login terlebih dahulu.",
+        ));
+    };
+    if let Some(roles) = allowed_roles {
+        if !roles.iter().any(|r| *r == user.role) {
+            return Err(json_error(
+                StatusCode::FORBIDDEN,
+                "Akses ditolak: Anda tidak memiliki izin untuk fitur ini.",
+            ));
+        }
+    }
+    Ok(user)
+}
+
 async fn health(State(state): State<AppState>) -> Response {
     let needs_setup = !state.db.has_active_admin_user().unwrap_or(false);
     let date_wib = now_wib_date_str();
@@ -133,7 +155,7 @@ async fn health(State(state): State<AppState>) -> Response {
     Json(json!({
         "ok": true,
         "engine": "RUST_AXUM_MODULAR",
-        "module": "module_1_core_auth",
+        "module": "module_2_master_data",
         "version": APP_VERSION,
         "sqlite": true,
         "needs_setup": needs_setup,

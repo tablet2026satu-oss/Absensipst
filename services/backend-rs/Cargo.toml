@@ -7,11 +7,15 @@ description = "Absensi SMK Face AI - Backend Rust Axum (Migrasi Bertahap Modul p
 [dependencies]
 anyhow = "1.0"
 axum = "0.8"
+base64 = "0.22"
+calamine = "0.38"
 chrono = { version = "0.4", features = ["clock"] }
 chrono-tz = "0.10"
 hex = "0.4"
 rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rusqlite = { version = "0.35", features = ["bundled"] }
+rust_xlsxwriter = "0.104"
 scrypt = "0.12"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

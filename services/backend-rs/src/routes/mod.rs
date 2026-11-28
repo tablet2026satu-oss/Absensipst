@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod master;
 
 use std::time::Instant;
 
@@ -40,6 +41,7 @@ impl AppState {
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .merge(auth::router())
+        .merge(master::router())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             security_headers_and_csrf,
