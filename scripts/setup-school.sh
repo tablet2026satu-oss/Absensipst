@@ -272,7 +272,7 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
   if [[ ! -f "$APP_DIR/node_modules/ws/lib/stream.js" ]] || [[ ! -f "$APP_DIR/node_modules/express/package.json" ]] || [[ ! -f "$APP_DIR/node_modules/vite/package.json" ]] || [[ ! -f "$APP_DIR/node_modules/@ffmpeg-installer/ffmpeg/package.json" ]]; then
     echo "[setup-school] node_modules belum lengkap/rusak; menjalankan npm install..."
     rm -rf "$APP_DIR/node_modules/ws" 2>/dev/null || true
-    npm install --no-audit --no-fund
+    npm install --legacy-peer-deps --no-audit --no-fund
   fi
   fix_binary_permissions
   echo "[setup-school] Membangun bundle produksi Vite (dist/)..."

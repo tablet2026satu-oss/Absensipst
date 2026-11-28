@@ -601,7 +601,7 @@ else
   if [[ "$SHOULD_INSTALL" -eq 1 ]]; then
     log "Menginstal dependensi dengan $PM..."
     case "$PM" in
-      npm)  npm install --no-audit --no-fund ;;
+      npm)  npm install --legacy-peer-deps --no-audit --no-fund ;;
       pnpm) pnpm install --frozen-lockfile || pnpm install ;;
       yarn) yarn install ;;
       bun)  bun install ;;

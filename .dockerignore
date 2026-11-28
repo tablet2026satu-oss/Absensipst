@@ -18,7 +18,4 @@ tmp
 npm-debug.log*
 services/*/target
 src/**/*.test.ts
-src/components
-src/App.tsx
-src/main.tsx
-src/index.css
+

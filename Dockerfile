@@ -8,15 +8,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 COPY services/face-service-rs/Cargo.toml ./Cargo.toml
 COPY services/face-service-rs/src ./src
-RUN cargo test --release && cargo build --release && strip /build/target/release/face-service-rs
+RUN cargo test --release \
+    && cargo build --release \
+    && mkdir -p /out \
+    && cp /build/target/release/face-service-rs /out/face-service-rs \
+    && (cp -a /build/target/release/libonnxruntime.so* /out/ 2>/dev/null || true) \
+    && (strip /out/face-service-rs || true)
 
 # ==============================================================================
 # Stage 2: Build Frontend React + Vite Bundle
 # ==============================================================================
 FROM node:24-slim AS web-builder
 WORKDIR /app
-COPY package.json ./
-RUN npm install --no-audit --no-fund
+COPY package.json .npmrc* ./
+RUN npm install --legacy-peer-deps --no-audit --no-fund
 COPY index.html tsconfig.json vite.config.ts ./
 COPY src ./src
 COPY public ./public
@@ -41,7 +46,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
     MEDIAPIPE_MODEL_DIR=/app/models/mediapipe_arcface \
     BLAZEFACE_FULL_RANGE=1 \
     PIPER_BIN=/usr/local/piper/piper \
-    PIPER_MODEL=/app/models/piper/id_ID-news_tts-medium.onnx
+    PIPER_MODEL=/app/models/piper/id_ID-news_tts-medium.onnx \
+    LD_LIBRARY_PATH=/app/bin
 
 WORKDIR /app
 
@@ -56,8 +62,8 @@ RUN mkdir -p /app/models/mediapipe_arcface /app/models/piper /app/bin \
     /app/storage/secrets /app/storage/wa_auth /app/storage/debug /var/log/supervisor
 
 # 3. Install Node.js production dependencies & expose bundled static FFmpeg globally
-COPY package.json ./
-RUN npm install --omit=dev --no-audit --no-fund \
+COPY package.json .npmrc* ./
+RUN npm install --omit=dev --legacy-peer-deps --no-audit --no-fund \
     && npm cache clean --force \
     && FFMPEG_BIN="$(node -e 'console.log(require("@ffmpeg-installer/ffmpeg").path)')" \
     && chmod +x "$FFMPEG_BIN" \
@@ -82,7 +88,7 @@ RUN ARCH="$(uname -m)"; \
     fi
 
 # 5. Copy only runtime artifacts (stripped Rust binary, Vite dist/, server TS modules)
-COPY --from=rust-builder /build/target/release/face-service-rs /app/bin/face-service-rs
+COPY --from=rust-builder /out/ /app/bin/
 RUN chmod +x /app/bin/face-service-rs
 COPY --from=web-builder /app/dist /app/dist
 COPY server.ts favicon.ico ./
