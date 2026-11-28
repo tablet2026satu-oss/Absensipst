@@ -462,7 +462,7 @@ mod tests {
     use tempfile::TempDir;
     use tower::ServiceExt;
 
-    use crate::routes::build_router;
+    use crate::{config::AppConfig, db::DbPool, routes::build_router};
 
     fn test_app() -> (TempDir, Router) {
         let tmp = TempDir::new().unwrap();
