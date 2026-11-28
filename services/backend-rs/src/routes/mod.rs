@@ -1,0 +1,94 @@
+pub mod auth;
+
+use std::time::Instant;
+
+use axum::{
+    extract::{Request, State},
+    http::{header, HeaderValue, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    Json, Router,
+};
+
+use crate::{
+    config::AppConfig,
+    db::DbPool,
+    security::{is_same_origin_mutation, RateLimiter, SESSION_COOKIE},
+};
+
+#[derive(Clone)]
+pub struct AppState {
+    pub config: AppConfig,
+    pub db: DbPool,
+    pub start_instant: Instant,
+    pub login_limiter: RateLimiter,
+    pub setup_limiter: RateLimiter,
+}
+
+impl AppState {
+    pub fn new(config: AppConfig, db: DbPool) -> Self {
+        Self {
+            config,
+            db,
+            start_instant: Instant::now(),
+            login_limiter: RateLimiter::new(10, 15 * 60_000),
+            setup_limiter: RateLimiter::new(8, 15 * 60_000),
+        }
+    }
+}
+
+pub fn build_router(state: AppState) -> Router {
+    Router::new()
+        .merge(auth::router())
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            security_headers_and_csrf,
+        ))
+        .with_state(state)
+}
+
+async fn security_headers_and_csrf(
+    State(_state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path().to_string();
+    let method = req.method().as_str().to_string();
+    let has_session_cookie = req
+        .headers()
+        .get(header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|c| c.contains(&format!("{SESSION_COOKIE}=")));
+
+    if path.starts_with("/api/") && has_session_cookie {
+        let origin = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok());
+        let host = req.headers().get(header::HOST).and_then(|v| v.to_str().ok());
+        let fwd_host = req
+            .headers()
+            .get("x-forwarded-host")
+            .and_then(|v| v.to_str().ok());
+
+        if !is_same_origin_mutation(&method, origin, host, fwd_host) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "Origin permintaan tidak valid." })),
+            )
+                .into_response();
+        }
+    }
+
+    let mut res = next.run(req).await;
+    let headers = res.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("strict-origin-when-cross-origin"),
+    );
+    if let Ok(val) = HeaderValue::from_str("camera=(), microphone=(), geolocation=()") {
+        headers.insert("permissions-policy", val);
+    }
+    res
+}

@@ -82,7 +82,7 @@ Jika Anda membutuhkan deteksi wajah kamera RTSP + enrollment/perbandingan wajah,
 
 ```bash
 # Install Rust compiler (hanya perlu saat build)
-sudo apt-get install -y pkg-config libssl-dev g++ ca-certificates libgomp1
+sudo apt-get install -y pkg-config libssl-dev g++ nasm ca-certificates libgomp1
 curl https://sh.rustup.rs -sSf | sh -s -- -y
 source "$HOME/.cargo/env"
 

@@ -24,6 +24,7 @@ mod blazeface;
 mod landmarker;
 mod pipeline;
 mod quality;
+mod rtsp;
 mod tracker;
 
 use arcface::{cosine_similarity, match_1_to_n, GalleryEntry};
@@ -229,6 +230,7 @@ async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         "ok": true,
         "engine": "MEDIAPIPE_ARCFACE_RUST",
         "model": "mediapipe_blazeface+arcface_512d",
+        "rtsp_ingest": "retina_h264",
         "landmarker_loaded": has_lmk,
         "rust_accel": true,
         "active_camera_workers": cams,
@@ -497,14 +499,165 @@ async fn reload_cameras(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn process_camera_rgb_frame(
+    state: &AppState,
+    cam: &CameraItem,
+    fps: u32,
+    ingest_mode: &str,
+    rgb: &RgbImage,
+    tracker: &mut IoUTracker,
+    vote_buf: &mut TrackVoteBuffer,
+    client: &reqwest::Client,
+    last_hb: &mut f64,
+) {
+    let cam_id = cam.id;
+    let now_sec = now_epoch_sec();
+    if now_sec - *last_hb >= 15.0 {
+        *last_hb = now_sec;
+        let url = state.backend_url.read().await.clone();
+        let _ = client
+            .post(format!("{url}/api/internal/cameras/{cam_id}/heartbeat"))
+            .header("X-Internal-Token", &state.internal_token)
+            .json(&serde_json::json!({
+                "online": true,
+                "connected": true,
+                "fps": fps,
+                "ingest_mode": ingest_mode,
+                "last_frame_at": now_wib_str()
+            }))
+            .send()
+            .await;
+    }
+
+    let mut cfg = state.quality_cfg.read().await.clone();
+    let s_raw_now = state.settings_raw.read().await.clone();
+    let cam_min_face = cam.min_face_size.unwrap_or(cfg.min_face_size).max(16.0);
+    let cam_max_face = cam.max_face_size.unwrap_or(cfg.max_face_size);
+    let nom_w = parse_camera_width(cam.resolusi.as_deref());
+    let scale_ratio = if nom_w > 0.0 && (rgb.width() as f32) < nom_w {
+        ((rgb.width() as f32) / nom_w).clamp(0.1, 1.0)
+    } else {
+        1.0
+    };
+    cfg.min_face_size = (cam_min_face * scale_ratio).max(16.0);
+    if cam_max_face > 0.0 {
+        cfg.max_face_size = (cam_max_face * scale_ratio).max(cfg.min_face_size);
+    }
+
+    let mut stats = GateDropStats::default();
+    let faces = {
+        let mut pipe = state.pipeline.lock().await;
+        pipe.analyze_image(rgb, &cfg, &mut stats).ok().map(|x| x.0)
+    };
+    let Some(faces) = faces else {
+        return;
+    };
+
+    let valid_faces = rank_largest_and_best_faces(faces, 0.55);
+    if valid_faces.is_empty() {
+        return;
+    }
+
+    let boxes: Vec<BBox> = valid_faces
+        .iter()
+        .map(|f| BBox {
+            x1: f.bbox[0],
+            y1: f.bbox[1],
+            x2: f.bbox[2],
+            y2: f.bbox[3],
+        })
+        .collect();
+    let tids = tracker.assign_tracks(&boxes, now_sec, Some(s_raw_now.vote_window_sec));
+    vote_buf.clear_expired(now_sec, s_raw_now.vote_window_sec);
+    let gallery = state.gallery.read().await.clone();
+    let url = state.backend_url.read().await.clone();
+
+    for (f, tid) in valid_faces.iter().zip(tids.into_iter()) {
+        if !tracker.can_dispatch(tid, now_sec) {
+            continue;
+        }
+        let (adaptive_ok, rec_thresh, _) = resolve_adaptive_threshold(f.quality_score, &cfg);
+        if f.quality_score < s_raw_now.min_snapshot_quality || !adaptive_ok {
+            continue;
+        }
+
+        let m = match_1_to_n(
+            &f.embedding,
+            &gallery,
+            rec_thresh,
+            s_raw_now.match_margin_min,
+        );
+        let recognized_id = if let Some(sid) = m.best_id {
+            let (confirmed, _) = vote_buf.record_and_evaluate(
+                tid,
+                sid,
+                m.best_similarity,
+                now_sec,
+                s_raw_now.vote_threshold,
+                s_raw_now.vote_window_sec,
+                2,
+            );
+            if !confirmed {
+                continue;
+            }
+            Some(sid)
+        } else {
+            None
+        };
+
+        tracker.mark_dispatched(tid, now_sec);
+        let snap_name = format!("cam{cam_id}_t{tid}_{}.jpg", now_sec as u64);
+        let snap_dir = state.data_dir.join("snapshots");
+        let _ = std::fs::create_dir_all(&snap_dir);
+        save_face_crop(
+            rgb,
+            f.bbox,
+            &snap_dir.join(&snap_name),
+            s_raw_now.capture_jpeg_quality,
+        );
+
+        let _ = client
+            .post(format!("{url}/api/internal/face-event"))
+            .header("X-Internal-Token", &state.internal_token)
+            .json(&serde_json::json!({
+                "camera_id": cam_id,
+                "student_id": recognized_id,
+                "similarity": m.best_similarity,
+                "confidence": f.confidence,
+                "quality_score": f.quality_score,
+                "embedding": f.embedding,
+                "snapshot_rel_path": format!("/data/snapshots/{snap_name}")
+            }))
+            .send()
+            .await;
+    }
+}
+
+async fn send_camera_offline_heartbeat(
+    state: &AppState,
+    client: &reqwest::Client,
+    cam_id: i64,
+    error_msg: &str,
+) {
+    let url = state.backend_url.read().await.clone();
+    let _ = client
+        .post(format!("{url}/api/internal/cameras/{cam_id}/heartbeat"))
+        .header("X-Internal-Token", &state.internal_token)
+        .json(&serde_json::json!({
+            "online": false,
+            "connected": false,
+            "error": error_msg
+        }))
+        .send()
+        .await;
+}
+
 async fn run_rtsp_camera_worker(
     state: AppState,
     cam: CameraItem,
     mut stop_rx: tokio::sync::watch::Receiver<bool>,
 ) {
-    use tokio::io::AsyncReadExt;
-    use tokio::process::Command;
-
     let cam_id = cam.id;
     let fps = cam.fps.unwrap_or(5).clamp(1, 15);
     let mut tracker = IoUTracker::new(0.25, 4.0, 12.0);
@@ -513,189 +666,76 @@ async fn run_rtsp_camera_worker(
         .timeout(Duration::from_secs(4))
         .build()
         .unwrap_or_default();
+    let mut last_hb = 0.0_f64;
 
     while !*stop_rx.borrow() {
         let s_raw = state.settings_raw.read().await.clone();
         let req_cap_w = cam.capture_max_width.unwrap_or(s_raw.capture_max_width);
-        let vf = if req_cap_w == 0 {
-            format!("fps={fps}")
-        } else {
-            let max_w = req_cap_w.max(320);
-            format!("fps={fps},scale='min({max_w},iw)':-2")
-        };
 
-        let child = Command::new("ffmpeg")
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-rtsp_transport",
-                "tcp",
-                "-stimeout",
-                "7000000",
-                "-i",
-                &cam.rtsp_url,
-                "-vf",
-                &vf,
-                "-q:v",
-                "2",
-                "-f",
-                "image2pipe",
-                "-vcodec",
-                "mjpeg",
-                "pipe:1",
-            ])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-
-        let Ok(mut child) = child else {
-            tokio::time::sleep(Duration::from_secs(10)).await;
-            continue;
-        };
-
-        let Some(mut stdout) = child.stdout.take() else {
-            let _ = child.kill().await;
-            tokio::time::sleep(Duration::from_secs(10)).await;
-            continue;
-        };
-
-        let mut buf: Vec<u8> = Vec::with_capacity(256 * 1024);
-        let mut chunk = [0_u8; 32 * 1024];
-        let mut last_hb = 0.0_f64;
+        let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<RgbImage>(2);
+        let mut producer_stop = stop_rx.clone();
+        let rtsp_url_clone = cam.rtsp_url.clone();
+        let producer_handle = tokio::spawn(async move {
+            rtsp::run_retina_h264_session(
+                cam_id,
+                &rtsp_url_clone,
+                fps,
+                req_cap_w,
+                &mut producer_stop,
+                frame_tx,
+            )
+            .await
+        });
 
         loop {
-            tokio::select! {
-                _ = stop_rx.changed() => {
-                    if *stop_rx.borrow() {
-                        let _ = child.kill().await;
-                        return;
-                    }
+            let next_msg = tokio::select! {
+                _ = stop_rx.wait_for(|v| *v) => None,
+                msg = frame_rx.recv() => msg,
+            };
+            let Some(rgb) = next_msg else {
+                break;
+            };
+            process_camera_rgb_frame(
+                &state,
+                &cam,
+                fps,
+                "retina_h264",
+                &rgb,
+                &mut tracker,
+                &mut vote_buf,
+                &client,
+                &mut last_hb,
+            )
+            .await;
+        }
+        drop(frame_rx);
+
+        let outcome = producer_handle.await.unwrap_or_else(|e| {
+            rtsp::RetinaOutcome::Reconnect(format!("Retina H.264 worker panic: {e}"))
+        });
+
+        match outcome {
+            rtsp::RetinaOutcome::Stopped => return,
+            rtsp::RetinaOutcome::Reconnect(reason) => {
+                tracing::warn!("Camera #{cam_id}: {reason}; reconnect Retina H.264 dalam 4 detik...");
+                send_camera_offline_heartbeat(&state, &client, cam_id, &reason).await;
+                last_hb = 0.0;
+                tokio::select! {
+                    _ = stop_rx.wait_for(|v| *v) => return,
+                    _ = tokio::time::sleep(Duration::from_secs(4)) => {}
                 }
-                read_res = stdout.read(&mut chunk) => {
-                    match read_res {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            buf.extend_from_slice(&chunk[..n]);
-                            while let Some(jpeg_bytes) = extract_next_jpeg(&mut buf) {
-                                let now_sec = now_epoch_sec();
-                                if now_sec - last_hb >= 15.0 {
-                                    last_hb = now_sec;
-                                    let url = state.backend_url.read().await.clone();
-                                    let _ = client
-                                        .post(format!("{url}/api/internal/cameras/{cam_id}/heartbeat"))
-                                        .header("X-Internal-Token", &state.internal_token)
-                                        .json(&serde_json::json!({
-                                            "connected": true,
-                                            "fps": fps,
-                                            "last_frame_at": now_wib_str()
-                                        }))
-                                        .send()
-                                        .await;
-                                }
-
-                                if let Ok(dyn_img) = image::load_from_memory(&jpeg_bytes) {
-                                    let rgb = dyn_img.to_rgb8();
-                                    let mut cfg = state.quality_cfg.read().await.clone();
-                                    let s_raw_now = state.settings_raw.read().await.clone();
-                                    let cam_min_face = cam.min_face_size.unwrap_or(cfg.min_face_size).max(16.0);
-                                    let cam_max_face = cam.max_face_size.unwrap_or(cfg.max_face_size);
-                                    let nom_w = parse_camera_width(cam.resolusi.as_deref());
-                                    let scale_ratio = if nom_w > 0.0 && (rgb.width() as f32) < nom_w {
-                                        ((rgb.width() as f32) / nom_w).clamp(0.1, 1.0)
-                                    } else {
-                                        1.0
-                                    };
-                                    cfg.min_face_size = (cam_min_face * scale_ratio).max(16.0);
-                                    if cam_max_face > 0.0 {
-                                        cfg.max_face_size = (cam_max_face * scale_ratio).max(cfg.min_face_size);
-                                    }
-
-                                    let mut stats = GateDropStats::default();
-                                    let faces = {
-                                        let mut pipe = state.pipeline.lock().await;
-                                        pipe.analyze_image(&rgb, &cfg, &mut stats).ok().map(|x| x.0)
-                                    };
-                                    if let Some(valid_faces) = faces {
-                                        let valid_faces = rank_largest_and_best_faces(valid_faces, 0.55);
-                                        if !valid_faces.is_empty() {
-                                            let boxes: Vec<BBox> = valid_faces.iter().map(|f| BBox {
-                                                x1: f.bbox[0],
-                                                y1: f.bbox[1],
-                                                x2: f.bbox[2],
-                                                y2: f.bbox[3],
-                                            }).collect();
-                                            let tids = tracker.assign_tracks(&boxes, now_sec, Some(s_raw_now.vote_window_sec));
-                                            vote_buf.clear_expired(now_sec, s_raw_now.vote_window_sec);
-                                            let gallery = state.gallery.read().await.clone();
-                                            let url = state.backend_url.read().await.clone();
-
-                                            for (f, tid) in valid_faces.iter().zip(tids.into_iter()) {
-                                                if !tracker.can_dispatch(tid, now_sec) {
-                                                    continue;
-                                                }
-                                                let (adaptive_ok, rec_thresh, _) = resolve_adaptive_threshold(f.quality_score, &cfg);
-                                                if f.quality_score < s_raw_now.min_snapshot_quality || !adaptive_ok {
-                                                    continue;
-                                                }
-
-                                                let m = match_1_to_n(&f.embedding, &gallery, rec_thresh, s_raw_now.match_margin_min);
-                                                let recognized_id = if let Some(sid) = m.best_id {
-                                                    let (confirmed, _) = vote_buf.record_and_evaluate(
-                                                        tid, sid, m.best_similarity, now_sec,
-                                                        s_raw_now.vote_threshold, s_raw_now.vote_window_sec, 2,
-                                                    );
-                                                    if !confirmed { continue; }
-                                                    Some(sid)
-                                                } else {
-                                                    None
-                                                };
-
-                                                tracker.mark_dispatched(tid, now_sec);
-                                                let snap_name = format!("cam{cam_id}_t{tid}_{}.jpg", now_sec as u64);
-                                                let snap_dir = state.data_dir.join("snapshots");
-                                                let _ = std::fs::create_dir_all(&snap_dir);
-                                                save_face_crop(&rgb, f.bbox, &snap_dir.join(&snap_name), s_raw_now.capture_jpeg_quality);
-
-                                                let _ = client
-                                                    .post(format!("{url}/api/internal/face-event"))
-                                                    .header("X-Internal-Token", &state.internal_token)
-                                                    .json(&serde_json::json!({
-                                                        "camera_id": cam_id,
-                                                        "student_id": recognized_id,
-                                                        "similarity": m.best_similarity,
-                                                        "confidence": f.confidence,
-                                                        "quality_score": f.quality_score,
-                                                        "embedding": f.embedding,
-                                                        "snapshot_rel_path": format!("/data/snapshots/{snap_name}")
-                                                    }))
-                                                    .send()
-                                                    .await;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+            }
+            rtsp::RetinaOutcome::UnsupportedCodec(reason) => {
+                tracing::error!("Camera #{cam_id}: {reason}");
+                send_camera_offline_heartbeat(&state, &client, cam_id, &reason).await;
+                last_hb = 0.0;
+                tokio::select! {
+                    _ = stop_rx.wait_for(|v| *v) => return,
+                    _ = tokio::time::sleep(Duration::from_secs(30)) => {}
                 }
             }
         }
-        let _ = child.kill().await;
-        tokio::time::sleep(Duration::from_secs(5)).await;
     }
-}
-
-fn extract_next_jpeg(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
-    let start = buf.windows(2).position(|w| w == [0xFF, 0xD8])?;
-    if start > 0 {
-        buf.drain(0..start);
-    }
-    let end_rel = buf[2..].windows(2).position(|w| w == [0xFF, 0xD9])?;
-    let end = end_rel + 4;
-    let frame = buf[..end].to_vec();
-    buf.drain(0..end);
-    Some(frame)
 }
 
 fn parse_camera_width(resolusi: Option<&str>) -> f32 {
