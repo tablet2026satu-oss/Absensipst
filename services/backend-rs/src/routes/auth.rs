@@ -155,7 +155,7 @@ async fn health(State(state): State<AppState>) -> Response {
     Json(json!({
         "ok": true,
         "engine": "RUST_AXUM_MODULAR",
-        "module": "module_2_master_data",
+        "module": "module_3_schedules_attendance",
         "version": APP_VERSION,
         "sqlite": true,
         "needs_setup": needs_setup,

@@ -150,7 +150,7 @@ impl From<rusqlite::Error> for DbOpError {
 
 #[derive(Clone)]
 pub struct DbPool {
-    conn: Arc<Mutex<Connection>>,
+    pub(crate) conn: Arc<Mutex<Connection>>,
     version: Arc<AtomicU64>,
 }
 
@@ -464,7 +464,7 @@ impl DbPool {
         self.version.load(Ordering::Relaxed)
     }
 
-    fn bump_version(&self) {
+    pub(crate) fn bump_version(&self) {
         self.version.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -1926,7 +1926,7 @@ impl DbPool {
     }
 }
 
-fn read_jurusans_conn(conn: &Connection) -> Result<Vec<JurusanRecord>> {
+pub(crate) fn read_jurusans_conn(conn: &Connection) -> Result<Vec<JurusanRecord>> {
     let mut stmt = conn.prepare("SELECT id, kode, nama FROM jurusans ORDER BY id ASC")?;
     let rows = stmt
         .query_map([], |r| {
@@ -1940,7 +1940,7 @@ fn read_jurusans_conn(conn: &Connection) -> Result<Vec<JurusanRecord>> {
     Ok(rows)
 }
 
-fn read_kelas_conn(conn: &Connection) -> Result<Vec<KelasRecord>> {
+pub(crate) fn read_kelas_conn(conn: &Connection) -> Result<Vec<KelasRecord>> {
     let mut stmt = conn.prepare(
         "SELECT id, jurusan_id, tingkat, nama, shift FROM kelas ORDER BY id ASC",
     )?;
@@ -1958,7 +1958,7 @@ fn read_kelas_conn(conn: &Connection) -> Result<Vec<KelasRecord>> {
     Ok(rows)
 }
 
-fn read_student_by_id_tx(conn: &Connection, id: i64) -> Result<Option<StudentRecord>> {
+pub(crate) fn read_student_by_id_tx(conn: &Connection, id: i64) -> Result<Option<StudentRecord>> {
     conn.query_row(
         "SELECT id, nis, nisn, nama, nickname, kelas_id, tanggal_lahir, status,
                 embedding, embedding_quality_score, embedding_updated_at, foto_ref, wa_ortu, created_at
@@ -1989,7 +1989,19 @@ fn read_student_by_id_tx(conn: &Connection, id: i64) -> Result<Option<StudentRec
     .map_err(Into::into)
 }
 
-fn decode_embedding_blob(raw: &[u8]) -> Option<Vec<f32>> {
+pub(crate) fn encode_embedding_blob(vec: &[f32]) -> Option<Vec<u8>> {
+    if vec.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(vec.len() * 4);
+    for &v in vec {
+        let safe = if v.is_finite() { v } else { 0.0 };
+        out.extend_from_slice(&safe.to_le_bytes());
+    }
+    Some(out)
+}
+
+pub(crate) fn decode_embedding_blob(raw: &[u8]) -> Option<Vec<f32>> {
     if raw.len() < 4 || raw.len() % 4 != 0 {
         return None;
     }
@@ -2153,7 +2165,7 @@ fn normalize_wa_provider(raw: &str) -> &'static str {
     }
 }
 
-fn merge_and_normalize_settings(raw_json: Option<&str>) -> Value {
+pub(crate) fn merge_and_normalize_settings(raw_json: Option<&str>) -> Value {
     let mut base = default_settings_json();
     if let Some(txt) = raw_json {
         if let Ok(Value::Object(parsed)) = serde_json::from_str::<Value>(txt) {

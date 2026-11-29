@@ -78,7 +78,7 @@ fn value_as_positive_i64(v: Option<&Value>) -> Option<i64> {
     }
 }
 
-fn spawn_face_camera_reload(state: &AppState) {
+pub(crate) fn spawn_face_camera_reload(state: &AppState) {
     let url = format!(
         "{}/cameras/reload",
         state.config.face_service_url.trim_end_matches('/')
