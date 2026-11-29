@@ -963,17 +963,17 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK);
 
-        // 3. Seed 1 gate + 1 camera langsung di SQLite (route gates/cameras di Modul 4)
+        // 3. Seed gate/camera jika belum ada dari seed awal (route gates/cameras di Modul 4)
         {
             let conn = Connection::open(&sqlite_path).unwrap();
             conn.execute(
-                "INSERT INTO gates (id, nama_gerbang, lokasi, tipe)
+                "INSERT OR IGNORE INTO gates (id, nama_gerbang, lokasi, tipe)
                  VALUES (1, 'Gerbang Utama', 'Depan', 'BOTH')",
                 [],
             )
             .unwrap();
             conn.execute(
-                "INSERT INTO cameras (id, nama_kamera, gate_id, rtsp_url, resolusi, fps, aktif, status)
+                "INSERT OR IGNORE INTO cameras (id, nama_kamera, gate_id, rtsp_url, resolusi, fps, aktif, status)
                  VALUES (1, 'Kamera 1', 1, 'rtsp://127.0.0.1/test', '1280x720', 5, 1, 'ONLINE')",
                 [],
             )
