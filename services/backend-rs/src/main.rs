@@ -6,6 +6,7 @@ use absensi_backend_rs::{
     db::DbPool,
     routes::{
         build_router,
+        clusters::run_nightly_reembed_and_merge,
         face::{call_face_service_get, call_face_service_post, FaceServiceResult},
         AppState,
     },
@@ -126,6 +127,27 @@ async fn main() {
         }
     });
 
+    let reembed_state = state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            interval.tick().await;
+            match run_nightly_reembed_and_merge(&reembed_state, false).await {
+                Ok(res) if res.get("skipped").and_then(Value::as_bool) == Some(false) => {
+                    tracing::info!(
+                        "[NightlyReembed] Rekonsiliasi selesai: {}",
+                        res.get("summary").cloned().unwrap_or(Value::Null)
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::error!("[NightlyReembed] Error: {err}");
+                }
+            }
+        }
+    });
+
     let app = build_router(state);
 
     let listener = tokio::net::TcpListener::bind(&addr)
@@ -133,7 +155,7 @@ async fn main() {
         .unwrap_or_else(|e| panic!("Gagal bind ke {addr}: {e}"));
 
     tracing::info!(
-        "Absensi Backend Rust (Modul 4: Gerbang, Kamera RTSP & Face AI) berjalan di http://{addr}"
+        "Absensi Backend Rust (Modul 5: Klaster Anonim, Face Reviews & Nightly Re-Embed) berjalan di http://{addr}"
     );
 
     axum::serve(

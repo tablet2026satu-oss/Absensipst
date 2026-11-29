@@ -1,10 +1,11 @@
 pub mod attendance;
 pub mod auth;
+pub mod clusters;
 pub mod face;
 pub mod master;
 
 use std::{
-    sync::{Arc, Mutex},
+    sync::{atomic::AtomicBool, Arc, Mutex},
     time::Instant,
 };
 
@@ -33,6 +34,7 @@ pub struct AppState {
     pub setup_limiter: RateLimiter,
     pub hadir_cache: Arc<Mutex<Option<(String, u64, i64, HadirRosterPayload)>>>,
     pub face_runtime: FaceRuntimeState,
+    pub nightly_reembed_running: Arc<AtomicBool>,
 }
 
 impl AppState {
@@ -45,6 +47,7 @@ impl AppState {
             setup_limiter: RateLimiter::new(8, 15 * 60_000),
             hadir_cache: Arc::new(Mutex::new(None)),
             face_runtime: FaceRuntimeState::new(),
+            nightly_reembed_running: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -55,6 +58,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(master::router())
         .merge(attendance::router())
         .merge(face::router())
+        .merge(clusters::router())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             security_headers_and_csrf,
