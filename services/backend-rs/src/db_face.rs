@@ -974,19 +974,18 @@ impl DbPool {
                 }
 
                 tx.commit()?;
-                return Ok(json!({
+                json!({
                     "ok": true,
                     "anonymous": true,
                     "cluster_id": cluster_id
-                }));
-            }
-
-            // 2. Recognized Student Event
-            let sid = input.student_id.unwrap();
-            let Some(student) = read_student_by_id_tx(&tx, sid)? else {
-                remove_snapshot_if_local(data_dir, input.snapshot_rel_path.as_deref());
-                return Err(DbOpError::NotFound("Siswa tidak ditemukan.".to_string()));
-            };
+                })
+            } else {
+                // 2. Recognized Student Event
+                let sid = input.student_id.unwrap();
+                let Some(student) = read_student_by_id_tx(&tx, sid)? else {
+                    remove_snapshot_if_local(data_dir, input.snapshot_rel_path.as_deref());
+                    return Err(DbOpError::NotFound("Siswa tidak ditemukan.".to_string()));
+                };
 
             let kelas_jur: Option<(i64, i64)> = tx
                 .query_row(
@@ -1200,12 +1199,13 @@ impl DbPool {
                 }
             }
 
-            tx.commit()?;
-            json!({
-                "ok": true,
-                "deduplicated": eval.deduplicated,
-                "embeddingUpdated": embedding_updated
-            })
+                tx.commit()?;
+                json!({
+                    "ok": true,
+                    "deduplicated": eval.deduplicated,
+                    "embeddingUpdated": embedding_updated
+                })
+            }
         };
 
         if mutated {

@@ -178,13 +178,13 @@ pub(crate) fn require_internal_access(
     Ok(())
 }
 
-pub(crate) enum FaceServiceResult {
+pub enum FaceServiceResult {
     Ok(Value),
     HttpError(StatusCode, String),
     Unreachable,
 }
 
-pub(crate) async fn call_face_service_post(
+pub async fn call_face_service_post(
     state: &AppState,
     endpoint: &str,
     payload: Value,
@@ -233,7 +233,7 @@ pub(crate) async fn call_face_service_post(
     FaceServiceResult::HttpError(out_status, detail)
 }
 
-pub(crate) async fn call_face_service_get(
+pub async fn call_face_service_get(
     state: &AppState,
     endpoint: &str,
     timeout_secs: u64,
