@@ -16,9 +16,9 @@ RUN touch src/lib.rs src/main.rs \
 FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      curl ca-certificates tzdata \
+      curl ca-certificates tzdata ffmpeg \
     && rm -rf /var/lib/apt/lists/* \
-    && mkdir -p /app/data /app/storage/secrets
+    && mkdir -p /app/data /app/storage/secrets /app/storage/debug_detection
 
 ENV TZ=Asia/Jakarta \
     HOST=0.0.0.0 \

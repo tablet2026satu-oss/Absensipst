@@ -1,5 +1,6 @@
 pub mod attendance;
 pub mod auth;
+pub mod face;
 pub mod master;
 
 use std::{
@@ -19,6 +20,7 @@ use crate::{
     config::AppConfig,
     db::DbPool,
     db_attendance::HadirRosterPayload,
+    face_ai::FaceRuntimeState,
     security::{is_same_origin_mutation, RateLimiter, SESSION_COOKIE},
 };
 
@@ -30,6 +32,7 @@ pub struct AppState {
     pub login_limiter: RateLimiter,
     pub setup_limiter: RateLimiter,
     pub hadir_cache: Arc<Mutex<Option<(String, u64, i64, HadirRosterPayload)>>>,
+    pub face_runtime: FaceRuntimeState,
 }
 
 impl AppState {
@@ -41,6 +44,7 @@ impl AppState {
             login_limiter: RateLimiter::new(10, 15 * 60_000),
             setup_limiter: RateLimiter::new(8, 15 * 60_000),
             hadir_cache: Arc::new(Mutex::new(None)),
+            face_runtime: FaceRuntimeState::new(),
         }
     }
 }
@@ -50,6 +54,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(auth::router())
         .merge(master::router())
         .merge(attendance::router())
+        .merge(face::router())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             security_headers_and_csrf,

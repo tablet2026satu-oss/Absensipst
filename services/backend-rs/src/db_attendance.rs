@@ -1320,7 +1320,7 @@ impl DbPool {
     }
 }
 
-fn load_settings_tx(conn: &Connection) -> anyhow::Result<Value> {
+pub(crate) fn load_settings_tx(conn: &Connection) -> anyhow::Result<Value> {
     let raw: Option<String> = conn
         .query_row(
             "SELECT value_json FROM settings WHERE key = 'app_settings'",
@@ -1331,7 +1331,7 @@ fn load_settings_tx(conn: &Connection) -> anyhow::Result<Value> {
     Ok(merge_and_normalize_settings(raw.as_deref()))
 }
 
-fn read_schedules_tx(conn: &Connection) -> rusqlite::Result<Vec<ScheduleRecord>> {
+pub(crate) fn read_schedules_tx(conn: &Connection) -> rusqlite::Result<Vec<ScheduleRecord>> {
     let mut stmt = conn.prepare(
         "SELECT id, jurusan_id, hari, jam_masuk_mulai, jam_masuk_selesai,
                 jam_keluar_mulai, jam_keluar_selesai, toleransi_terlambat_menit
@@ -1354,7 +1354,7 @@ fn read_schedules_tx(conn: &Connection) -> rusqlite::Result<Vec<ScheduleRecord>>
     res
 }
 
-fn read_kelas_overrides_tx(conn: &Connection) -> rusqlite::Result<Vec<KelasOverrideRecord>> {
+pub(crate) fn read_kelas_overrides_tx(conn: &Connection) -> rusqlite::Result<Vec<KelasOverrideRecord>> {
     let mut stmt = conn.prepare(
         "SELECT id, kelas_id, hari, jam_masuk_mulai, jam_masuk_selesai,
                 jam_keluar_mulai, jam_keluar_selesai, alasan
@@ -1377,7 +1377,7 @@ fn read_kelas_overrides_tx(conn: &Connection) -> rusqlite::Result<Vec<KelasOverr
     res
 }
 
-fn read_schedule_exceptions_tx(conn: &Connection) -> rusqlite::Result<Vec<ScheduleExceptionRecord>> {
+pub(crate) fn read_schedule_exceptions_tx(conn: &Connection) -> rusqlite::Result<Vec<ScheduleExceptionRecord>> {
     let mut stmt = conn.prepare(
         "SELECT id, tanggal, scope, ref_id, tipe, catatan, jam_masuk_override, jam_keluar_override
          FROM schedule_exceptions ORDER BY id ASC",

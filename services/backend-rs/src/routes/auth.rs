@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::{collections::HashSet, net::SocketAddr};
 
 use axum::{
     extract::{ConnectInfo, State},
@@ -13,7 +13,8 @@ use serde_json::json;
 use crate::{
     config::{now_wib_date_str, now_wib_datetime_str, APP_VERSION},
     db::UserPublic,
-    routes::AppState,
+    face_ai::{diagnose_ffmpeg_error, resolve_ffmpeg_details},
+    routes::{face::call_face_service_get, AppState},
     security::{
         build_session_cookie_header, hash_password, is_valid_email, validate_setup_password,
         verify_password, SESSION_COOKIE,
@@ -147,21 +148,62 @@ pub(crate) fn require_auth(
 async fn health(State(state): State<AppState>) -> Response {
     let needs_setup = !state.db.has_active_admin_user().unwrap_or(false);
     let date_wib = now_wib_date_str();
+    let now_str = now_wib_datetime_str();
     let (logs_today, daily_today, pending_clusters, ready_clusters) = state
         .db
         .get_today_stats(&date_wib)
         .unwrap_or((0, 0, 0, 0));
 
+    let ffmpeg_res = resolve_ffmpeg_details(&HashSet::new());
+    let ffmpeg_error = if ffmpeg_res.found_executable {
+        None
+    } else {
+        let hint = if let Some(first) = ffmpeg_res.non_executable_paths.first() {
+            format!("spawn {first} EACCES")
+        } else {
+            "spawn ffmpeg ENOENT".to_string()
+        };
+        Some(diagnose_ffmpeg_error(&hint, &ffmpeg_res))
+    };
+
+    let face_health = call_face_service_get(&state, "/health", 1).await;
+    let runtime_snap = state.face_runtime.snapshot();
+    let node_worker = state
+        .db
+        .get_worker_status_json(
+            &state.config.data_dir,
+            &state.config.sqlite_file,
+            &runtime_snap,
+            &now_str,
+            false,
+        )
+        .unwrap_or_else(|_| json!({ "engine": "IDLE" }));
+    let embedding_dimensions = state
+        .db
+        .summarize_embedding_dimensions()
+        .unwrap_or_else(|_| json!({}));
+    let face_service = face_health.unwrap_or_else(|| {
+        json!({
+            "ok": false,
+            "mode": node_worker["engine"],
+        })
+    });
+
     Json(json!({
         "ok": true,
         "engine": "RUST_AXUM_MODULAR",
-        "module": "module_3_schedules_attendance",
+        "module": "module_4_gates_cameras_face_ai",
         "version": APP_VERSION,
         "sqlite": true,
         "needs_setup": needs_setup,
         "timezone": "Asia/Jakarta",
-        "server_time_wib": now_wib_datetime_str(),
+        "server_time_wib": now_str,
         "uptime_sec": state.start_instant.elapsed().as_secs(),
+        "ffmpeg_ready": ffmpeg_res.found_executable,
+        "ffmpeg_error": ffmpeg_error,
+        "face_service": face_service,
+        "node_worker": node_worker,
+        "embedding_dimensions": embedding_dimensions,
         "today_stats": {
             "date_wib": date_wib,
             "attendance_logs_today": logs_today,

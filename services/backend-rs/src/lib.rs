@@ -2,6 +2,8 @@ pub mod attendance;
 pub mod config;
 pub mod db;
 pub mod db_attendance;
+pub mod db_face;
 pub mod excel;
+pub mod face_ai;
 pub mod routes;
 pub mod security;

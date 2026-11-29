@@ -4,8 +4,80 @@ use absensi_backend_rs::{
     attendance::JakartaNowParts,
     config::AppConfig,
     db::DbPool,
-    routes::{build_router, AppState},
+    routes::{
+        build_router,
+        face::{call_face_service_get, call_face_service_post, FaceServiceResult},
+        AppState,
+    },
 };
+use serde_json::{json, Value};
+
+async fn sync_face_service_runtime(state: &AppState) {
+    let Ok((enrolled_count, active_rtsp_count)) = state.db.count_enrolled_and_active_cameras() else {
+        return;
+    };
+    let Some(py_health) = call_face_service_get(state, "/health", 3).await else {
+        state.face_runtime.set_python_online(false, false);
+        return;
+    };
+    if !py_health.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+        state.face_runtime.set_python_online(false, false);
+        return;
+    }
+
+    state.face_runtime.set_python_online(true, true);
+    let web_backend_url = py_health
+        .get("web_backend_url")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let backend_error = py_health
+        .get("backend_error")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    state
+        .face_runtime
+        .set_diagnostics(web_backend_url.clone(), backend_error, Some(true));
+
+    let local_backend_url = format!("http://127.0.0.1:{}", state.config.port);
+    let url_mismatch = web_backend_url.as_deref() != Some(local_backend_url.as_str());
+    let backend_unreachable = py_health.get("backend_reachable").and_then(Value::as_bool) == Some(false);
+    let active_workers = py_health
+        .get("active_camera_workers")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let gallery_size = py_health
+        .get("gallery_size")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+
+    if url_mismatch
+        || backend_unreachable
+        || (active_rtsp_count > 0 && active_workers == 0)
+        || (enrolled_count > 0 && gallery_size == 0)
+    {
+        if let FaceServiceResult::Ok(reload_res) = call_face_service_post(
+            state,
+            "/cameras/reload",
+            json!({ "web_backend_url": local_backend_url }),
+            5,
+        )
+        .await
+        {
+            let next_url = reload_res
+                .get("web_backend_url")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or(web_backend_url);
+            let next_err = reload_res
+                .get("backend_error")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            state
+                .face_runtime
+                .set_diagnostics(next_url, next_err, Some(true));
+        }
+    }
+}
 
 #[tokio::main]
 async fn main() {
@@ -44,13 +116,25 @@ async fn main() {
         }
     });
 
+    let face_state = state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        let mut interval = tokio::time::interval(Duration::from_secs(30));
+        loop {
+            interval.tick().await;
+            sync_face_service_runtime(&face_state).await;
+        }
+    });
+
     let app = build_router(state);
 
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .unwrap_or_else(|e| panic!("Gagal bind ke {addr}: {e}"));
 
-    tracing::info!("Absensi Backend Rust (Modul 3: Jadwal, Kehadiran & Scheduler) berjalan di http://{addr}");
+    tracing::info!(
+        "Absensi Backend Rust (Modul 4: Gerbang, Kamera RTSP & Face AI) berjalan di http://{addr}"
+    );
 
     axum::serve(
         listener,
