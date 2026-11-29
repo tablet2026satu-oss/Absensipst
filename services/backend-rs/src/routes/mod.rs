@@ -3,6 +3,7 @@ pub mod auth;
 pub mod clusters;
 pub mod face;
 pub mod master;
+pub mod portal;
 
 use std::{
     sync::{atomic::AtomicBool, Arc, Mutex},
@@ -16,12 +17,15 @@ use axum::{
     response::{IntoResponse, Response},
     Json, Router,
 };
+use serde_json::Value;
+use tokio::sync::broadcast;
 
 use crate::{
     config::AppConfig,
     db::DbPool,
     db_attendance::HadirRosterPayload,
     face_ai::FaceRuntimeState,
+    portal::WsCooldownTracker,
     security::{is_same_origin_mutation, RateLimiter, SESSION_COOKIE},
 };
 
@@ -35,10 +39,13 @@ pub struct AppState {
     pub hadir_cache: Arc<Mutex<Option<(String, u64, i64, HadirRosterPayload)>>>,
     pub face_runtime: FaceRuntimeState,
     pub nightly_reembed_running: Arc<AtomicBool>,
+    pub ws_tx: broadcast::Sender<Value>,
+    pub panggil_cooldown: WsCooldownTracker,
 }
 
 impl AppState {
     pub fn new(config: AppConfig, db: DbPool) -> Self {
+        let (ws_tx, _) = broadcast::channel(512);
         Self {
             config,
             db,
@@ -48,7 +55,13 @@ impl AppState {
             hadir_cache: Arc::new(Mutex::new(None)),
             face_runtime: FaceRuntimeState::new(),
             nightly_reembed_running: Arc::new(AtomicBool::new(false)),
+            ws_tx,
+            panggil_cooldown: WsCooldownTracker::new(),
         }
+    }
+
+    pub fn broadcast_ws(&self, payload: Value) {
+        let _ = self.ws_tx.send(payload);
     }
 }
 
@@ -59,6 +72,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(attendance::router())
         .merge(face::router())
         .merge(clusters::router())
+        .merge(portal::router())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             security_headers_and_csrf,

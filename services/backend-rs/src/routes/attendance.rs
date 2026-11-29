@@ -429,6 +429,11 @@ async fn simulate_recognition(
         .unwrap_or(200.0);
     let simulated_time = val_opt_nonempty_str(body.get("simulatedTime"))
         .or_else(|| val_opt_nonempty_str(body.get("simulated_time")));
+    let force_call = body
+        .get("forceCall")
+        .or_else(|| body.get("force_call"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
 
     let now = JakartaNowParts::now();
     match state.db.simulate_recognition(
@@ -452,12 +457,35 @@ async fn simulate_recognition(
             }
             Json(Value::Object(obj)).into_response()
         }
-        Ok(SimulateOutcome::Anonymous { quality_score }) => Json(json!({
-            "ok": true,
-            "anonymous": true,
-            "quality_score": quality_score,
-        }))
-        .into_response(),
+        Ok(SimulateOutcome::Anonymous {
+            quality_score,
+            cluster_id,
+            promoted_ready,
+            time_now,
+        }) => {
+            if promoted_ready {
+                if let Some(cid) = cluster_id {
+                    state.broadcast_ws(json!({
+                        "event": "anonymous_cluster_ready",
+                        "cluster_id": cid,
+                        "camera_id": camera_id,
+                    }));
+                }
+            }
+            state.broadcast_ws(json!({
+                "event": "face_detected",
+                "camera_id": camera_id,
+                "anonymous": true,
+                "message": "Wajah baru terdeteksi. Menunggu verifikasi.",
+                "timestamp": time_now,
+            }));
+            Json(json!({
+                "ok": true,
+                "anonymous": true,
+                "quality_score": quality_score,
+            }))
+            .into_response()
+        }
         Ok(SimulateOutcome::Recognized {
             deduplicated,
             log_type,
@@ -465,9 +493,46 @@ async fn simulate_recognition(
             quality_score,
             embedding_updated,
             maintenance_optimal,
+            student_id: sid,
+            gate_id,
+            nama,
+            nickname,
+            nisn,
+            kelas_nama,
+            time_now,
         }) => {
             if embedding_updated {
                 spawn_face_camera_reload(&state);
+            }
+            if !deduplicated {
+                state.broadcast_ws(json!({
+                    "event": "attendance_updated",
+                    "camera_id": camera_id,
+                    "student_id": sid,
+                    "tipe": log_type,
+                    "status": log_status,
+                    "timestamp": time_now,
+                }));
+            }
+            if state.panggil_cooldown.should_emit_student_recognized(
+                sid,
+                camera_id,
+                force_call,
+                now_epoch_ms(),
+            ) {
+                state.broadcast_ws(json!({
+                    "event": "student_recognized",
+                    "camera_id": camera_id,
+                    "gate_id": gate_id,
+                    "student_id": sid,
+                    "nama": nama,
+                    "nickname": nickname,
+                    "nisn": nisn,
+                    "kelas": kelas_nama,
+                    "tipe": log_type,
+                    "status": log_status,
+                    "timestamp": time_now,
+                }));
             }
             Json(json!({
                 "ok": true,

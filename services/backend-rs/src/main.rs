@@ -94,6 +94,7 @@ async fn main() {
     let addr = format!("{}:{}", cfg.host, cfg.port);
     let state = AppState::new(cfg, db.clone());
 
+    let sched_state = state.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(5)).await;
         let mut interval = tokio::time::interval(Duration::from_secs(60));
@@ -108,6 +109,10 @@ async fn main() {
                         res.marked_no_checkout,
                         res.queued
                     );
+                    sched_state.broadcast_ws(json!({
+                        "event": "attendance_updated",
+                        "source": "scheduler",
+                    }));
                 }
                 Ok(_) => {}
                 Err(err) => {
@@ -156,7 +161,7 @@ async fn main() {
         .unwrap_or_else(|e| panic!("Gagal bind ke {addr}: {e}"));
 
     tracing::info!(
-        "Absensi Backend Rust (Modul 5: Klaster Anonim, Face Reviews & Nightly Re-Embed) berjalan di http://{addr}"
+        "Absensi Backend Rust (Modul 6: Portal Tamu, Kiosk, TTS, Notifikasi & WebSocket /ws) berjalan di http://{addr}"
     );
 
     axum::serve(

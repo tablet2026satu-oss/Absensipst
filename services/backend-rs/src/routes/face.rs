@@ -1144,7 +1144,7 @@ async fn internal_camera_heartbeat(
         id,
         CameraTelemetryPatch {
             connected: online,
-            last_error: err_opt,
+            last_error: err_opt.clone(),
             fps: val_f64(body.get("fps")),
             frames_decoded: val_i64(body.get("frames_decoded")),
             raw_faces_seen: val_i64(body.get("raw_faces_seen")),
@@ -1158,6 +1158,13 @@ async fn internal_camera_heartbeat(
             last_detect_at: opt_str_patch("last_detect_at"),
         },
     );
+
+    state.broadcast_ws(json!({
+        "event": "camera_heartbeat",
+        "camera_id": id,
+        "online": online,
+        "error": err_opt,
+    }));
 
     Json(json!({ "ok": true })).into_response()
 }
@@ -1237,11 +1244,41 @@ async fn internal_face_event(
         snapshot_rel_path,
     };
 
-    match state
-        .db
-        .process_internal_face_event(&state.config.data_dir, input, &JakartaNowParts::now())
-    {
-        Ok(val) => Json(val).into_response(),
+    match state.db.process_internal_face_event_with_ws(
+        &state.config.data_dir,
+        input,
+        &JakartaNowParts::now(),
+    ) {
+        Ok(outcome) => {
+            for ev in outcome.ws_events {
+                state.broadcast_ws(ev);
+            }
+            if let Some(pm) = outcome.panggil_meta {
+                if state.panggil_cooldown.should_emit_student_recognized(
+                    pm.student_id,
+                    pm.camera_id,
+                    false,
+                    now_epoch_ms(),
+                ) {
+                    state.broadcast_ws(json!({
+                        "event": "student_recognized",
+                        "camera_id": pm.camera_id,
+                        "gate_id": pm.gate_id,
+                        "student_id": pm.student_id,
+                        "nama": pm.nama,
+                        "nickname": pm.nickname,
+                        "nisn": pm.nisn,
+                        "kelas": pm.kelas,
+                        "tipe": pm.tipe,
+                        "status": pm.status,
+                        "confidence": pm.confidence,
+                        "similarity": pm.similarity,
+                        "timestamp": pm.timestamp,
+                    }));
+                }
+            }
+            Json(outcome.http_body).into_response()
+        }
         Err(e) => map_db_err(e),
     }
 }

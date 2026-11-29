@@ -70,6 +70,9 @@ pub enum SimulateOutcome {
     },
     Anonymous {
         quality_score: f64,
+        cluster_id: Option<i64>,
+        promoted_ready: bool,
+        time_now: String,
     },
     Recognized {
         deduplicated: bool,
@@ -78,6 +81,13 @@ pub enum SimulateOutcome {
         quality_score: f64,
         embedding_updated: bool,
         maintenance_optimal: bool,
+        student_id: i64,
+        gate_id: i64,
+        nama: String,
+        nickname: String,
+        nisn: String,
+        kelas_nama: String,
+        time_now: String,
     },
 }
 
@@ -581,6 +591,8 @@ impl DbPool {
                     )
                     .optional()?;
 
+                let mut sim_cluster_id: Option<i64> = None;
+                let mut sim_promoted = false;
                 if let Some((cid, hit_count, distinct_days, best_snap, best_q, status)) =
                     cluster_row
                 {
@@ -588,11 +600,11 @@ impl DbPool {
                     let new_best_q = if q_score > best_q { q_score } else { best_q };
                     let ready_hits = settings["cluster_ready_hits"].as_i64().unwrap_or(5);
                     let ready_days = settings["cluster_ready_days"].as_i64().unwrap_or(1);
-                    let new_status = if status == "PENDING"
+                    let promoted = status == "PENDING"
                         && !best_snap.is_empty()
                         && new_hits >= ready_hits
-                        && distinct_days >= ready_days
-                    {
+                        && distinct_days >= ready_days;
+                    let new_status = if promoted {
                         "READY"
                     } else {
                         status.as_str()
@@ -604,10 +616,15 @@ impl DbPool {
                          WHERE id = ?6",
                         params![new_hits, now_str, camera_id, new_best_q, new_status, cid],
                     )?;
+                    sim_cluster_id = Some(cid);
+                    sim_promoted = promoted;
                 }
                 tx.commit()?;
                 return Ok(SimulateOutcome::Anonymous {
                     quality_score: q_score,
+                    cluster_id: sim_cluster_id,
+                    promoted_ready: sim_promoted,
+                    time_now: time_now.to_string(),
                 });
             }
 
@@ -615,13 +632,17 @@ impl DbPool {
             let student = read_student_by_id_tx(&tx, sid)?
                 .ok_or_else(|| DbOpError::NotFound("Siswa tidak ditemukan.".to_string()))?;
 
-            let kelas_jur: Option<(i64, i64)> = tx
+            let kelas_info: Option<(i64, i64, String)> = tx
                 .query_row(
-                    "SELECT id, jurusan_id FROM kelas WHERE id = ?1",
+                    "SELECT id, jurusan_id, nama FROM kelas WHERE id = ?1",
                     params![student.kelas_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
+            let kelas_jur = kelas_info.as_ref().map(|(id, jid, _)| (*id, *jid));
+            let kelas_nama = kelas_info
+                .map(|(_, _, n)| n)
+                .unwrap_or_else(|| "-".to_string());
 
             let schedules = read_schedules_tx(&tx)?;
             let kelas_overrides = read_kelas_overrides_tx(&tx)?;
@@ -855,6 +876,11 @@ impl DbPool {
             }
 
             tx.commit()?;
+            let nickname_out = if student.nickname.trim().is_empty() {
+                student.nama.clone()
+            } else {
+                student.nickname.clone()
+            };
             SimulateOutcome::Recognized {
                 deduplicated: eval.deduplicated,
                 log_type: eval.log_type,
@@ -862,6 +888,13 @@ impl DbPool {
                 quality_score: q_score,
                 embedding_updated,
                 maintenance_optimal: final_quality >= target.clamp(0.5, 0.99),
+                student_id: student.id,
+                gate_id: cam_gate_id,
+                nama: student.nama,
+                nickname: nickname_out,
+                nisn: student.nisn,
+                kelas_nama,
+                time_now: time_now.to_string(),
             }
         };
 

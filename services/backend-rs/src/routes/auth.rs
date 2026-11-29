@@ -61,7 +61,7 @@ pub(crate) fn json_error(status: StatusCode, message: impl Into<String>) -> Resp
     (status, Json(json!({ "error": message.into() }))).into_response()
 }
 
-fn client_ip_from_headers(
+pub(crate) fn client_ip_from_headers(
     headers: &HeaderMap,
     connect_info: Option<&ConnectInfo<SocketAddr>>,
 ) -> String {
@@ -192,7 +192,7 @@ async fn health(State(state): State<AppState>) -> Response {
     Json(json!({
         "ok": true,
         "engine": "RUST_AXUM_MODULAR",
-        "module": "module_5_clusters_reviews_reembed",
+        "module": "module_6_portal_kiosk_tts_ws",
         "version": APP_VERSION,
         "sqlite": true,
         "needs_setup": needs_setup,

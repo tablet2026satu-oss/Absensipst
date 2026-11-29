@@ -674,6 +674,30 @@ impl DbPool {
         Ok(rows)
     }
 
+#[derive(Debug, Clone)]
+pub struct RecognizedWsMeta {
+    pub camera_id: i64,
+    pub gate_id: i64,
+    pub student_id: i64,
+    pub nama: String,
+    pub nickname: String,
+    pub nisn: String,
+    pub kelas: String,
+    pub tipe: String,
+    pub status: String,
+    pub confidence: f64,
+    pub similarity: f64,
+    pub timestamp: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct FaceEventOutcome {
+    pub http_body: Value,
+    pub ws_events: Vec<Value>,
+    pub panggil_meta: Option<RecognizedWsMeta>,
+}
+
+impl DbPool {
     // =========================================================================
     // INTERNAL FACE EVENT (/api/internal/face-event)
     // =========================================================================
@@ -684,6 +708,16 @@ impl DbPool {
         input: FaceEventInput,
         now: &JakartaNowParts,
     ) -> Result<Value, DbOpError> {
+        self.process_internal_face_event_with_ws(data_dir, input, now)
+            .map(|res| res.http_body)
+    }
+
+    pub fn process_internal_face_event_with_ws(
+        &self,
+        data_dir: &Path,
+        input: FaceEventInput,
+        now: &JakartaNowParts,
+    ) -> Result<FaceEventOutcome, DbOpError> {
         let mut mutated = false;
         let out = {
             let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
@@ -700,17 +734,21 @@ impl DbPool {
             let (passed, threshold_q) = passes_snapshot_quality_threshold(input.quality_score, min_q);
             if !passed {
                 remove_snapshot_if_local(data_dir, input.snapshot_rel_path.as_deref());
-                return Ok(json!({
-                    "ok": true,
-                    "skipped": true,
-                    "quality_score": input.quality_score,
-                    "min_snapshot_quality": threshold_q,
-                    "reason": format!(
-                        "Kualitas gambar {:.1}% di bawah batas minimal {}%.",
-                        input.quality_score * 100.0,
-                        (threshold_q * 100.0).round() as i64
-                    )
-                }));
+                return Ok(FaceEventOutcome {
+                    http_body: json!({
+                        "ok": true,
+                        "skipped": true,
+                        "quality_score": input.quality_score,
+                        "min_snapshot_quality": threshold_q,
+                        "reason": format!(
+                            "Kualitas gambar {:.1}% di bawah batas minimal {}%.",
+                            input.quality_score * 100.0,
+                            (threshold_q * 100.0).round() as i64
+                        )
+                    }),
+                    ws_events: Vec::new(),
+                    panggil_meta: None,
+                });
             }
 
             let gate_tipe: String = tx
@@ -725,6 +763,9 @@ impl DbPool {
             // 1. Anonymous Face Event -> Cluster Matching / Creation
             if input.student_id.is_none() {
                 let cluster_id: Option<i64>;
+                let mut hit_count_for_ws: i64 = 1;
+                let mut promoted_ready_for_ws = false;
+                let ready_hits_setting = settings["cluster_ready_hits"].as_i64().unwrap_or(5);
                 if let Some(emb) = input.embedding.as_ref().filter(|v| !v.is_empty()) {
                     struct ClusterRow {
                         id: i64,
@@ -924,6 +965,8 @@ impl DbPool {
                         }
 
                         cluster_id = Some(cl.id);
+                        hit_count_for_ws = new_hits;
+                        promoted_ready_for_ws = promoted;
                         mutated = true;
                     } else {
                         let new_cid: i64 = tx.query_row(
@@ -967,6 +1010,7 @@ impl DbPool {
                             ],
                         )?;
                         cluster_id = Some(new_cid);
+                        hit_count_for_ws = 1;
                         mutated = true;
                     }
                 } else {
@@ -974,11 +1018,39 @@ impl DbPool {
                 }
 
                 tx.commit()?;
-                json!({
-                    "ok": true,
+                let mut ws_events = Vec::new();
+                if promoted_ready_for_ws {
+                    if let Some(cid) = cluster_id {
+                        ws_events.push(json!({
+                            "event": "anonymous_cluster_ready",
+                            "cluster_id": cid,
+                            "camera_id": cam.id,
+                        }));
+                    }
+                }
+                ws_events.push(json!({
+                    "event": "face_detected",
+                    "camera_id": cam.id,
                     "anonymous": true,
-                    "cluster_id": cluster_id
-                })
+                    "cluster_id": cluster_id,
+                    "hit_count": hit_count_for_ws,
+                    "message": format!(
+                        "Wajah anonim #{} terdeteksi ({}/{} hit).",
+                        cluster_id.map(|c| c.to_string()).unwrap_or_default(),
+                        hit_count_for_ws,
+                        ready_hits_setting
+                    ),
+                    "timestamp": now.time_str,
+                }));
+                FaceEventOutcome {
+                    http_body: json!({
+                        "ok": true,
+                        "anonymous": true,
+                        "cluster_id": cluster_id
+                    }),
+                    ws_events,
+                    panggil_meta: None,
+                }
             } else {
                 // 2. Recognized Student Event
                 let sid = input.student_id.unwrap();
@@ -987,13 +1059,17 @@ impl DbPool {
                     return Err(DbOpError::NotFound("Siswa tidak ditemukan.".to_string()));
                 };
 
-            let kelas_jur: Option<(i64, i64)> = tx
+            let kelas_info: Option<(i64, i64, String)> = tx
                 .query_row(
-                    "SELECT id, jurusan_id FROM kelas WHERE id = ?1",
+                    "SELECT id, jurusan_id, nama FROM kelas WHERE id = ?1",
                     params![student.kelas_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
+            let kelas_jur = kelas_info.as_ref().map(|(id, jid, _)| (*id, *jid));
+            let kelas_nama = kelas_info
+                .map(|(_, _, n)| n)
+                .unwrap_or_else(|| "-".to_string());
             let schedules = read_schedules_tx(&tx)?;
             let kelas_overrides = read_kelas_overrides_tx(&tx)?;
             let exceptions = read_schedule_exceptions_tx(&tx)?;
@@ -1200,11 +1276,44 @@ impl DbPool {
             }
 
                 tx.commit()?;
-                json!({
-                    "ok": true,
-                    "deduplicated": eval.deduplicated,
-                    "embeddingUpdated": embedding_updated
-                })
+                let mut ws_events = Vec::new();
+                if !eval.deduplicated {
+                    ws_events.push(json!({
+                        "event": "attendance_updated",
+                        "camera_id": cam.id,
+                        "student_id": student.id,
+                        "tipe": eval.log_type,
+                        "status": eval.log_status,
+                        "timestamp": now.time_str,
+                    }));
+                }
+                let nickname_out = if student.nickname.trim().is_empty() {
+                    student.nama.clone()
+                } else {
+                    student.nickname.clone()
+                };
+                FaceEventOutcome {
+                    http_body: json!({
+                        "ok": true,
+                        "deduplicated": eval.deduplicated,
+                        "embeddingUpdated": embedding_updated
+                    }),
+                    ws_events,
+                    panggil_meta: Some(RecognizedWsMeta {
+                        camera_id: cam.id,
+                        gate_id: cam.gate_id,
+                        student_id: student.id,
+                        nama: student.nama,
+                        nickname: nickname_out,
+                        nisn: student.nisn,
+                        kelas: kelas_nama,
+                        tipe: eval.log_type,
+                        status: eval.log_status,
+                        confidence: input.confidence,
+                        similarity: input.similarity,
+                        timestamp: now.time_str.clone(),
+                    }),
+                }
             }
         };
 

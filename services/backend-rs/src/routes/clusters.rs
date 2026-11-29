@@ -390,7 +390,13 @@ async fn approve_face_review(
         auth_user.id,
         &now_wib_datetime_str(),
     ) {
-        Ok(_) => Json(json!({ "ok": true })).into_response(),
+        Ok(student_id) => {
+            state.broadcast_ws(json!({
+                "event": "face_update_approved",
+                "student_id": student_id,
+            }));
+            Json(json!({ "ok": true })).into_response()
+        }
         Err(e) => map_db_err(e),
     }
 }
@@ -765,6 +771,10 @@ pub async fn run_nightly_reembed_and_merge(
     if face_online {
         spawn_face_camera_reload(state);
     }
+    state.broadcast_ws(json!({
+        "event": "clusters_updated",
+        "source": "nightly_reembed",
+    }));
 
     let duration_ms = started.elapsed().as_millis() as u64;
     Ok(json!({
