@@ -135,10 +135,11 @@ async fn main() {
             interval.tick().await;
             match run_nightly_reembed_and_merge(&reembed_state, false).await {
                 Ok(res) if res.get("skipped").and_then(Value::as_bool) == Some(false) => {
-                    tracing::info!(
-                        "[NightlyReembed] Rekonsiliasi selesai: {}",
-                        res.get("summary").cloned().unwrap_or(Value::Null)
-                    );
+                    let summary = res
+                        .get("summary")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null);
+                    tracing::info!("[NightlyReembed] Rekonsiliasi selesai: {summary}");
                 }
                 Ok(_) => {}
                 Err(err) => {
