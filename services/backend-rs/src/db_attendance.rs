@@ -1337,19 +1337,21 @@ fn read_schedules_tx(conn: &Connection) -> rusqlite::Result<Vec<ScheduleRecord>>
                 jam_keluar_mulai, jam_keluar_selesai, toleransi_terlambat_menit
          FROM schedules ORDER BY id ASC",
     )?;
-    stmt.query_map([], |r| {
-        Ok(ScheduleRecord {
-            id: r.get(0)?,
-            jurusan_id: r.get(1)?,
-            hari: r.get(2)?,
-            jam_masuk_mulai: r.get(3)?,
-            jam_masuk_selesai: r.get(4)?,
-            jam_keluar_mulai: r.get(5)?,
-            jam_keluar_selesai: r.get(6)?,
-            toleransi_terlambat_menit: r.get(7)?,
-        })
-    })?
-    .collect()
+    let res = stmt
+        .query_map([], |r| {
+            Ok(ScheduleRecord {
+                id: r.get(0)?,
+                jurusan_id: r.get(1)?,
+                hari: r.get(2)?,
+                jam_masuk_mulai: r.get(3)?,
+                jam_masuk_selesai: r.get(4)?,
+                jam_keluar_mulai: r.get(5)?,
+                jam_keluar_selesai: r.get(6)?,
+                toleransi_terlambat_menit: r.get(7)?,
+            })
+        })?
+        .collect();
+    res
 }
 
 fn read_kelas_overrides_tx(conn: &Connection) -> rusqlite::Result<Vec<KelasOverrideRecord>> {
@@ -1358,19 +1360,21 @@ fn read_kelas_overrides_tx(conn: &Connection) -> rusqlite::Result<Vec<KelasOverr
                 jam_keluar_mulai, jam_keluar_selesai, alasan
          FROM kelas_overrides ORDER BY id ASC",
     )?;
-    stmt.query_map([], |r| {
-        Ok(KelasOverrideRecord {
-            id: r.get(0)?,
-            kelas_id: r.get(1)?,
-            hari: r.get(2)?,
-            jam_masuk_mulai: r.get(3)?,
-            jam_masuk_selesai: r.get(4)?,
-            jam_keluar_mulai: r.get(5)?,
-            jam_keluar_selesai: r.get(6)?,
-            alasan: r.get(7)?,
-        })
-    })?
-    .collect()
+    let res = stmt
+        .query_map([], |r| {
+            Ok(KelasOverrideRecord {
+                id: r.get(0)?,
+                kelas_id: r.get(1)?,
+                hari: r.get(2)?,
+                jam_masuk_mulai: r.get(3)?,
+                jam_masuk_selesai: r.get(4)?,
+                jam_keluar_mulai: r.get(5)?,
+                jam_keluar_selesai: r.get(6)?,
+                alasan: r.get(7)?,
+            })
+        })?
+        .collect();
+    res
 }
 
 fn read_schedule_exceptions_tx(conn: &Connection) -> rusqlite::Result<Vec<ScheduleExceptionRecord>> {
@@ -1378,19 +1382,21 @@ fn read_schedule_exceptions_tx(conn: &Connection) -> rusqlite::Result<Vec<Schedu
         "SELECT id, tanggal, scope, ref_id, tipe, catatan, jam_masuk_override, jam_keluar_override
          FROM schedule_exceptions ORDER BY id ASC",
     )?;
-    stmt.query_map([], |r| {
-        Ok(ScheduleExceptionRecord {
-            id: r.get(0)?,
-            tanggal: r.get(1)?,
-            scope: r.get(2)?,
-            ref_id: r.get(3)?,
-            tipe: r.get(4)?,
-            catatan: r.get(5)?,
-            jam_masuk_override: r.get(6)?,
-            jam_keluar_override: r.get(7)?,
-        })
-    })?
-    .collect()
+    let res = stmt
+        .query_map([], |r| {
+            Ok(ScheduleExceptionRecord {
+                id: r.get(0)?,
+                tanggal: r.get(1)?,
+                scope: r.get(2)?,
+                ref_id: r.get(3)?,
+                tipe: r.get(4)?,
+                catatan: r.get(5)?,
+                jam_masuk_override: r.get(6)?,
+                jam_keluar_override: r.get(7)?,
+            })
+        })?
+        .collect();
+    res
 }
 
 fn natural_cmp_ci(a: &str, b: &str) -> Ordering {
