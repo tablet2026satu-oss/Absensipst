@@ -1556,12 +1556,12 @@ mod tests {
         assert!(upd_cam["camera"]["min_face_size"].is_null());
 
         // 2. Buat jurusan/kelas/siswa -> test enroll + enroll-batch + compare-face
-        let jur = db.create_jurusan("RPL", "Rekayasa Perangkat Lunak").unwrap();
-        let kls = db.create_kelas(jur.id, "X", "RPL 1", "PAGI").unwrap();
+        let jur = db.create_jurusan("M4AI", "Rekayasa AI Modul 4").unwrap();
+        let kls = db.create_kelas(jur.id, "X", "X M4AI 1", "PAGI").unwrap();
         let stu = db
             .create_student(
-                "202601",
-                "0081234567",
+                "202699",
+                "0099123456",
                 "Andi Pratama",
                 "Andi",
                 kls.id,
@@ -1617,7 +1617,7 @@ mod tests {
                         .body(Body::from(
                             json!({
                                 "entries": [
-                                    { "filename": "0081234567_depan.jpg" },
+                                    { "filename": "0099123456_depan.jpg" },
                                     { "filename": "9999999999_unknown.jpg" }
                                 ]
                             })
