@@ -3,8 +3,9 @@ use serde_json::{json, Value};
 
 use crate::{
     attendance::calculate_attendance_percentage,
-    db::{read_cameras_conn, read_gates_conn, DbOpError, DbPool},
+    db::{DbOpError, DbPool},
     db_attendance::load_settings_tx,
+    db_face::{read_cameras_conn, read_gates_conn},
     portal::{count_recent_attempts_in_window, GUEST_RATE_LIMIT_WINDOW_MS},
 };
 

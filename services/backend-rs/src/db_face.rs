@@ -1520,7 +1520,7 @@ impl DbPool {
     }
 }
 
-fn read_cameras_conn(conn: &Connection) -> anyhow::Result<Vec<CameraRecord>> {
+pub(crate) fn read_cameras_conn(conn: &Connection) -> anyhow::Result<Vec<CameraRecord>> {
     let mut stmt = conn.prepare(
         "SELECT id, nama_kamera, gate_id, rtsp_url, resolusi, fps, aktif, status,
                 last_error, last_online_at, min_face_size, max_face_size, capture_max_width
@@ -1542,6 +1542,22 @@ fn read_cameras_conn(conn: &Connection) -> anyhow::Result<Vec<CameraRecord>> {
                 min_face_size: r.get(10)?,
                 max_face_size: r.get(11)?,
                 capture_max_width: r.get(12)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(collected)
+}
+
+pub(crate) fn read_gates_conn(conn: &Connection) -> anyhow::Result<Vec<GateRecord>> {
+    let mut stmt =
+        conn.prepare("SELECT id, nama_gerbang, lokasi, tipe FROM gates ORDER BY id ASC")?;
+    let collected = stmt
+        .query_map([], |r| {
+            Ok(GateRecord {
+                id: r.get(0)?,
+                nama_gerbang: r.get(1)?,
+                lokasi: r.get(2)?,
+                tipe: r.get(3)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
