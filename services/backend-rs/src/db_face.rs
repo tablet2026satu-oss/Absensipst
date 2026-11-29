@@ -673,6 +673,7 @@ impl DbPool {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
+}
 
 #[derive(Debug, Clone)]
 pub struct RecognizedWsMeta {
