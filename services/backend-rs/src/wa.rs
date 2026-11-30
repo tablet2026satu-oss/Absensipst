@@ -75,13 +75,13 @@ pub fn normalize_wa_provider(raw: &str) -> &'static str {
 }
 
 pub fn format_wa_message(template_text: &str, payload: &WaQueuePayload) -> String {
-    let non_empty = |v: &str| {
+    fn non_empty(v: &str) -> &str {
         if v.is_empty() {
             "-"
         } else {
             v
         }
-    };
+    }
     template_text
         .replace("{nama}", non_empty(&payload.nama))
         .replace("{kelas}", non_empty(&payload.kelas))

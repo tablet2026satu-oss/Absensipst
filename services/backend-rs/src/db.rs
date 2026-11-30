@@ -475,6 +475,14 @@ impl DbPool {
         self.version.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub(crate) fn with_conn<F, T>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&Connection) -> Result<T>,
+    {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        f(&conn)
+    }
+
     pub fn has_active_admin_user(&self) -> Result<bool> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare(
