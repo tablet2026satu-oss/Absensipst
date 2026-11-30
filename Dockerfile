@@ -68,6 +68,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     WA_SIDECAR_HOST=127.0.0.1 \
     WA_SIDECAR_PORT=8003 \
     MEDIAPIPE_MODEL_DIR=/app/models/mediapipe_arcface \
+    SCRFD_DETECTOR_ONNX=/app/models/mediapipe_arcface/det_10g.onnx \
     MEDIAPIPE_DETECTOR_ONNX=/app/models/mediapipe_arcface/blazeface_short_range.onnx \
     MEDIAPIPE_LANDMARK_ONNX=/app/models/mediapipe_arcface/face_landmark_192.onnx \
     ARCFACE_ONNX=/app/models/mediapipe_arcface/w600k_r50.onnx \
@@ -104,10 +105,11 @@ RUN curl -fsSL --retry 5 --retry-delay 3 --connect-timeout 30 \
     && curl -fsSL --retry 5 --retry-delay 3 --connect-timeout 30 \
       -o /tmp/buffalo_l.zip \
       https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip \
-    && unzip -j /tmp/buffalo_l.zip "*w600k_r50.onnx" -d /app/models/mediapipe_arcface \
+    && unzip -o -j /tmp/buffalo_l.zip "*w600k_r50.onnx" "*det_10g.onnx" -d /app/models/mediapipe_arcface \
     && rm -f /tmp/buffalo_l.zip \
     && test -s /app/models/mediapipe_arcface/blazeface_short_range.onnx \
     && test -s /app/models/mediapipe_arcface/face_landmark_192.onnx \
+    && test -s /app/models/mediapipe_arcface/det_10g.onnx \
     && test -s /app/models/mediapipe_arcface/w600k_r50.onnx
 
 # Pre-download Piper TTS binary (x86_64/arm64) & Indonesian voice model (offline TTS)

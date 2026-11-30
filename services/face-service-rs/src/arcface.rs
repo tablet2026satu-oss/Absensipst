@@ -18,12 +18,13 @@ impl ArcFaceEmbedder {
     }
 
     /// Ekstraksi embedding ArcFace 512-D L2-normalized dari wajah 112x112 RGB ter-align
+    /// Sesuai spec resmi InsightFace w600k_r50.onnx: mean=127.5, std=127.5 (range [-1, 1])
     pub fn embed_112(&mut self, aligned: &RgbImage) -> Result<Vec<f32>> {
         let mut input = Array4::<f32>::zeros((1, 3, 112, 112));
         for (x, y, p) in aligned.enumerate_pixels() {
-            input[[0, 0, y as usize, x as usize]] = (p[0] as f32 - 127.5) / 128.0;
-            input[[0, 1, y as usize, x as usize]] = (p[1] as f32 - 127.5) / 128.0;
-            input[[0, 2, y as usize, x as usize]] = (p[2] as f32 - 127.5) / 128.0;
+            input[[0, 0, y as usize, x as usize]] = (p[0] as f32 - 127.5) / 127.5;
+            input[[0, 1, y as usize, x as usize]] = (p[1] as f32 - 127.5) / 127.5;
+            input[[0, 2, y as usize, x as usize]] = (p[2] as f32 - 127.5) / 127.5;
         }
 
         let tensor = Tensor::from_array(input)?;

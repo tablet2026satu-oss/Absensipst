@@ -28,6 +28,7 @@ services:
       WA_SIDECAR_PORT: ${WA_SIDECAR_PORT:-8003}
       BLAZEFACE_FULL_RANGE: ${BLAZEFACE_FULL_RANGE:-0}
       MEDIAPIPE_MODEL_DIR: ${MEDIAPIPE_MODEL_DIR:-/app/models/mediapipe_arcface}
+      SCRFD_DETECTOR_ONNX: ${SCRFD_DETECTOR_ONNX:-/app/models/mediapipe_arcface/det_10g.onnx}
       MEDIAPIPE_DETECTOR_ONNX: ${MEDIAPIPE_DETECTOR_ONNX:-/app/models/mediapipe_arcface/blazeface_short_range.onnx}
       MEDIAPIPE_LANDMARK_ONNX: ${MEDIAPIPE_LANDMARK_ONNX:-/app/models/mediapipe_arcface/face_landmark_192.onnx}
       ARCFACE_ONNX: ${ARCFACE_ONNX:-/app/models/mediapipe_arcface/w600k_r50.onnx}

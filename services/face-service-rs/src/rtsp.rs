@@ -464,6 +464,10 @@ pub async fn run_ffmpeg_rtsp_session(
             "-hide_banner",
             "-loglevel",
             "warning",
+            "-threads",
+            "2",
+            "-filter_threads",
+            "2",
             "-rtsp_transport",
             "tcp",
             &timeout_flag,
@@ -505,6 +509,7 @@ pub async fn run_ffmpeg_rtsp_session(
 
         let Some(mut stdout) = child.stdout.take() else {
             let _ = child.kill().await;
+            let _ = child.wait().await;
             return RetinaOutcome::Reconnect("FFmpeg stdout pipe tidak tersedia".into());
         };
         let stderr_opt = child.stderr.take();
@@ -534,6 +539,8 @@ pub async fn run_ffmpeg_rtsp_session(
             tokio::select! {
                 _ = async { drop(stop_rx.wait_for(|v| *v).await); } => {
                     let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    stderr_task.abort();
                     return RetinaOutcome::Stopped;
                 }
                 read_res = tokio::time::timeout(Duration::from_secs(20), stdout.read(&mut read_buf)) => {
@@ -554,6 +561,8 @@ pub async fn run_ffmpeg_rtsp_session(
                                         frame_tx.try_send(rgb)
                                     {
                                         let _ = child.kill().await;
+                                        let _ = child.wait().await;
+                                        stderr_task.abort();
                                         return RetinaOutcome::Stopped;
                                     }
                                 }
@@ -562,11 +571,13 @@ pub async fn run_ffmpeg_rtsp_session(
                         Ok(Err(e)) => {
                             let _ = child.kill().await;
                             let _ = child.wait().await;
+                            stderr_task.abort();
                             return RetinaOutcome::Reconnect(format!("FFmpeg stdout read error: {e}"));
                         }
                         Err(_) => {
                             let _ = child.kill().await;
                             let _ = child.wait().await;
+                            stderr_task.abort();
                             return RetinaOutcome::Reconnect("FFmpeg RTSP tidak menerima frame selama 20s".into());
                         }
                     }

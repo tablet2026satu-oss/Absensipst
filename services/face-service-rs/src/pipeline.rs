@@ -6,8 +6,10 @@ use crate::arcface::ArcFaceEmbedder;
 use crate::blazeface::BlazeFaceDetector;
 use crate::landmarker::MediaPipeLandmarker;
 use crate::quality::{
-    compute_quality_score, estimate_pose_and_frontal, laplacian_variance, QualityConfig,
+    compute_face_brightness_stats, compute_quality_score, estimate_pose_and_frontal,
+    is_face_too_dark_or_flat, laplacian_variance, QualityConfig,
 };
+use crate::scrfd::ScrfdDetector;
 
 #[derive(Debug, Clone)]
 pub struct AnalyzedFace {
@@ -27,29 +29,73 @@ pub struct GateDropStats {
     pub dropped_landmark: u64,
     pub dropped_size: u64,
     pub dropped_blur: u64,
+    pub dropped_dark: u64,
     pub dropped_pose: u64,
     pub passed_embedding: u64,
 }
 
+enum DetectorBackend {
+    Scrfd(ScrfdDetector),
+    BlazeFace(BlazeFaceDetector),
+}
+
+struct RawFaceCandidate {
+    bbox: [f32; 4],
+    confidence: f32,
+    kps5: Option<[[f32; 2]; 5]>,
+    kps6: Option<[[f32; 2]; 6]>,
+}
+
 pub struct FacePipeline {
-    pub detector: BlazeFaceDetector,
+    detector: DetectorBackend,
+    pub detector_name: &'static str,
     pub landmarker: MediaPipeLandmarker,
     pub arcface: ArcFaceEmbedder,
 }
 
 impl FacePipeline {
     pub fn load(
-        det_path: &str,
+        scrfd_path: Option<&str>,
+        blazeface_path: &str,
         lmk_path: &str,
         arc_path: &str,
         intra_threads: usize,
         full_range_detector: bool,
     ) -> Result<Self> {
-        let detector = BlazeFaceDetector::load(det_path, intra_threads, full_range_detector)?;
+        let (detector, detector_name) = if let Some(sp) = scrfd_path {
+            if std::path::Path::new(sp).is_file() {
+                tracing::info!("Memuat detektor utama InsightFace SCRFD: {sp}");
+                (
+                    DetectorBackend::Scrfd(ScrfdDetector::load(sp, intra_threads)?),
+                    "scrfd_det_10g",
+                )
+            } else {
+                tracing::warn!("SCRFD '{sp}' tidak ditemukan; memakai BlazeFace fallback: {blazeface_path}");
+                (
+                    DetectorBackend::BlazeFace(BlazeFaceDetector::load(
+                        blazeface_path,
+                        intra_threads,
+                        full_range_detector,
+                    )?),
+                    "mediapipe_blazeface",
+                )
+            }
+        } else {
+            (
+                DetectorBackend::BlazeFace(BlazeFaceDetector::load(
+                    blazeface_path,
+                    intra_threads,
+                    full_range_detector,
+                )?),
+                "mediapipe_blazeface",
+            )
+        };
+
         let landmarker = MediaPipeLandmarker::load_optional(lmk_path, intra_threads)?;
         let arcface = ArcFaceEmbedder::load(arc_path, intra_threads)?;
         Ok(Self {
             detector,
+            detector_name,
             landmarker,
             arcface,
         })
@@ -61,7 +107,30 @@ impl FacePipeline {
         cfg: &QualityConfig,
         stats: &mut GateDropStats,
     ) -> Result<(Vec<AnalyzedFace>, Option<&'static str>)> {
-        let raw_dets = self.detector.detect(img, (cfg.min_confidence * 0.75).max(0.35))?;
+        let raw_thresh = (cfg.min_confidence * 0.85).max(0.42);
+        let raw_dets: Vec<RawFaceCandidate> = match &mut self.detector {
+            DetectorBackend::Scrfd(det) => det
+                .detect(img, raw_thresh)?
+                .into_iter()
+                .map(|d| RawFaceCandidate {
+                    bbox: d.bbox,
+                    confidence: d.confidence,
+                    kps5: Some(d.keypoints5),
+                    kps6: None,
+                })
+                .collect(),
+            DetectorBackend::BlazeFace(det) => det
+                .detect(img, raw_thresh)?
+                .into_iter()
+                .map(|d| RawFaceCandidate {
+                    bbox: d.bbox,
+                    confidence: d.confidence,
+                    kps5: None,
+                    kps6: Some(d.keypoints6),
+                })
+                .collect(),
+        };
+
         let mut valid = Vec::new();
         let mut last_reject: Option<&'static str> = None;
 
@@ -76,18 +145,30 @@ impl FacePipeline {
             let bw = det.bbox[2] - det.bbox[0];
             let bh = det.bbox[3] - det.bbox[1];
             let face_size = bw.min(bh);
+            let aspect = if bh > 1.0 { bw / bh } else { 0.0 };
             if face_size < cfg.min_face_size
                 || (cfg.max_face_size > 0.0 && face_size > cfg.max_face_size)
+                || !(0.45..=1.60).contains(&aspect)
             {
                 stats.dropped_size += 1;
                 last_reject = Some("face_size_out_of_range");
                 continue;
             }
 
-            let lm5 = match self
-                .landmarker
-                .extract_5_landmarks(img, det.bbox, &det.keypoints6)
-            {
+            // Tolak wajah hitam / gelap / backlit tanpa detail sebelum landmark/embedding/snapshot
+            let bright = compute_face_brightness_stats(img, det.bbox);
+            if is_face_too_dark_or_flat(bright, cfg.min_face_brightness) {
+                stats.dropped_dark += 1;
+                last_reject = Some("dark_face");
+                continue;
+            }
+
+            let lm5 = match self.landmarker.extract_5_landmarks(
+                img,
+                det.bbox,
+                det.kps5.as_ref(),
+                det.kps6.as_ref(),
+            ) {
                 Ok(lm) => lm,
                 Err(_) => {
                     stats.dropped_landmark += 1;
@@ -211,4 +292,3 @@ mod tests {
         assert_eq!(ranked[1].face_size_px, 340.0);
     }
 }
-

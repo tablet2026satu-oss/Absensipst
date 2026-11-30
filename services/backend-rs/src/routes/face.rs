@@ -1,8 +1,12 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     net::SocketAddr,
     path::Path,
     process::Stdio,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex as StdMutex, OnceLock,
+    },
     time::{Duration, Instant},
 };
 
@@ -431,12 +435,17 @@ async fn run_ffmpeg_probe_capture(
         "-hide_banner",
         "-loglevel",
         "info",
+        "-threads",
+        "2",
         "-rtsp_transport",
         "tcp",
         timeout_flag,
         "7000000",
         "-i",
         target_url,
+        "-an",
+        "-sn",
+        "-dn",
         "-frames:v",
         "1",
         "-q:v",
@@ -662,14 +671,51 @@ async fn preview_stream(
         .map(normalize_capture_max_width)
         .unwrap_or(default_cap_w);
 
-    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(16);
+    static NEXT_PREVIEW_ID: AtomicU64 = AtomicU64::new(1);
+    static ACTIVE_PREVIEWS: OnceLock<StdMutex<HashMap<String, (u64, tokio::sync::watch::Sender<bool>)>>> =
+        OnceLock::new();
+
+    struct PreviewStreamGuard {
+        key: String,
+        id: u64,
+        map: &'static StdMutex<HashMap<String, (u64, tokio::sync::watch::Sender<bool>)>>,
+    }
+
+    impl Drop for PreviewStreamGuard {
+        fn drop(&mut self) {
+            if let Ok(mut guard) = self.map.lock() {
+                if guard.get(&self.key).is_some_and(|(cur_id, _)| *cur_id == self.id) {
+                    guard.remove(&self.key);
+                }
+            }
+        }
+    }
+
+    let previews_map = ACTIVE_PREVIEWS.get_or_init(|| StdMutex::new(HashMap::new()));
+    let stream_id = NEXT_PREVIEW_ID.fetch_add(1, Ordering::Relaxed);
+    let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+    if let Ok(mut guard) = previews_map.lock() {
+        if let Some((_, prev_tx)) = guard.insert(target_url.clone(), (stream_id, cancel_tx)) {
+            let _ = prev_tx.send(true);
+        }
+    }
+    let guard = PreviewStreamGuard {
+        key: target_url.clone(),
+        id: stream_id,
+        map: previews_map,
+    };
+
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(8);
 
     tokio::spawn(async move {
+        let _stream_guard = guard;
+        let stream_started = Instant::now();
+        let max_stream_duration = Duration::from_secs(15 * 60);
         let mut blocked_bins: HashSet<String> = HashSet::new();
         let mut timeout_flag = "-stimeout".to_string();
 
         for _attempt in 0..4 {
-            if tx.is_closed() {
+            if tx.is_closed() || *cancel_rx.borrow() || stream_started.elapsed() >= max_stream_duration {
                 break;
             }
             let resolution = resolve_ffmpeg_details(&blocked_bins);
@@ -692,6 +738,8 @@ async fn preview_stream(
             };
 
             let Some(mut stdout) = child.stdout.take() else {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
                 break;
             };
             let stderr_opt = child.stderr.take();
@@ -718,15 +766,35 @@ async fn preview_stream(
             let mut got_any_frame = false;
 
             loop {
+                if stream_started.elapsed() >= max_stream_duration {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    stderr_handle.abort();
+                    return;
+                }
                 tokio::select! {
-                    _ = tx.closed() => {
+                    _ = async { drop(cancel_rx.wait_for(|v| *v).await); } => {
                         let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        stderr_handle.abort();
                         return;
                     }
-                    read_res = stdout.read(&mut read_buf) => {
+                    _ = tx.closed() => {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        stderr_handle.abort();
+                        return;
+                    }
+                    read_res = tokio::time::timeout(Duration::from_secs(20), stdout.read(&mut read_buf)) => {
                         match read_res {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => {
+                            Ok(Ok(0)) | Ok(Err(_)) => break,
+                            Err(_) => {
+                                let _ = child.kill().await;
+                                let _ = child.wait().await;
+                                stderr_handle.abort();
+                                return;
+                            }
+                            Ok(Ok(n)) => {
                                 let frames = extract_jpeg_frames_from_chunk(&mut jpeg_buf, &read_buf[..n]);
                                 for frame in frames {
                                     got_any_frame = true;
@@ -740,6 +808,8 @@ async fn preview_stream(
                                     payload.extend_from_slice(b"\r\n");
                                     if tx.send(Ok(Bytes::from(payload))).await.is_err() {
                                         let _ = child.kill().await;
+                                        let _ = child.wait().await;
+                                        stderr_handle.abort();
                                         return;
                                     }
                                 }
@@ -749,6 +819,7 @@ async fn preview_stream(
                 }
             }
 
+            let _ = child.kill().await;
             let _ = child.wait().await;
             let stderr_tail = stderr_handle.await.unwrap_or_default();
             if !got_any_frame {

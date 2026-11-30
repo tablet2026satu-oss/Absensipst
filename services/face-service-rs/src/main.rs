@@ -25,6 +25,7 @@ mod landmarker;
 mod pipeline;
 mod quality;
 mod rtsp;
+mod scrfd;
 mod tracker;
 
 use arcface::{cosine_similarity, match_1_to_n, GalleryEntry};
@@ -63,6 +64,7 @@ struct BackendSettings {
     blur_threshold: f32,
     max_yaw_deg: f32,
     max_pitch_deg: f32,
+    min_face_brightness: f32,
     min_snapshot_quality: f32,
     capture_max_width: u32,
     capture_jpeg_quality: u8,
@@ -90,6 +92,7 @@ impl Default for BackendSettings {
             blur_threshold: 100.0,
             max_yaw_deg: 30.0,
             max_pitch_deg: 25.0,
+            min_face_brightness: 48.0,
             min_snapshot_quality: 0.70,
             capture_max_width: 1920,
             capture_jpeg_quality: 92,
@@ -111,6 +114,7 @@ impl From<&BackendSettings> for QualityConfig {
             blur_threshold: s.blur_threshold,
             max_yaw_deg: s.max_yaw_deg,
             max_pitch_deg: s.max_pitch_deg,
+            min_face_brightness: s.min_face_brightness.clamp(20.0, 120.0),
             weight_confidence: s.weight_confidence,
             weight_size: s.weight_size,
             weight_sharpness: s.weight_sharpness,
@@ -170,6 +174,7 @@ impl CameraWorkerMetrics {
         self.win_stats.dropped_landmark += s.dropped_landmark;
         self.win_stats.dropped_size += s.dropped_size;
         self.win_stats.dropped_blur += s.dropped_blur;
+        self.win_stats.dropped_dark += s.dropped_dark;
         self.win_stats.dropped_pose += s.dropped_pose;
         self.win_stats.passed_embedding += s.passed_embedding;
     }
@@ -293,12 +298,16 @@ async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
     let url = state.backend_url.read().await.clone();
     let g_size = state.gallery.read().await.len();
     let cams = state.camera_tasks.lock().await.len();
-    let has_lmk = state.pipeline.lock().await.landmarker.has_landmark_model();
+    let (has_lmk, detector_name) = {
+        let pipe = state.pipeline.lock().await;
+        (pipe.landmarker.has_landmark_model(), pipe.detector_name)
+    };
 
     Json(serde_json::json!({
         "ok": true,
         "engine": "MEDIAPIPE_ARCFACE_RUST",
-        "model": "mediapipe_blazeface+arcface_512d",
+        "detector": detector_name,
+        "model": format!("{detector_name}+facemesh+arcface_512d"),
         "rtsp_ingest": "retina_h264+ffmpeg_fallback",
         "landmarker_loaded": has_lmk,
         "rust_accel": true,
@@ -632,7 +641,7 @@ async fn flush_detection_stats_if_due(
             "dropped_confidence": ws.dropped_confidence,
             "dropped_landmark": ws.dropped_landmark,
             "dropped_size": ws.dropped_size,
-            "dropped_blur": ws.dropped_blur,
+            "dropped_blur": ws.dropped_blur + ws.dropped_dark,
             "dropped_pose": ws.dropped_pose,
             "passed_embedding": ws.passed_embedding,
         }))
@@ -752,6 +761,7 @@ async fn process_camera_rgb_frame(
         + stats.dropped_landmark
         + stats.dropped_size
         + stats.dropped_blur
+        + stats.dropped_dark
         + stats.dropped_pose;
     metrics.dropped_filter += dropped_here;
     metrics.accumulate_gate_stats(&stats);
@@ -784,13 +794,14 @@ async fn process_camera_rgb_frame(
         if stats.total_raw > 0 && now_sec - metrics.last_drop_log_sec >= 15.0 {
             metrics.last_drop_log_sec = now_sec;
             tracing::info!(
-                "Camera #{cam_id} ({}x{}, min_face={:.0}px): {} wajah mentah ditolak filter [size={}, blur={}, pose={}, conf={}, lmk={}]",
+                "Camera #{cam_id} ({}x{}, min_face={:.0}px): {} wajah mentah ditolak filter [size={}, blur={}, dark={}, pose={}, conf={}, lmk={}]",
                 rgb.width(),
                 rgb.height(),
                 cfg.min_face_size,
                 stats.total_raw,
                 stats.dropped_size,
                 stats.dropped_blur,
+                stats.dropped_dark,
                 stats.dropped_pose,
                 stats.dropped_confidence,
                 stats.dropped_landmark
@@ -1018,7 +1029,7 @@ async fn run_rtsp_camera_worker(
 
         loop {
             let next_msg = tokio::select! {
-                _ = stop_rx.wait_for(|v| *v) => None,
+                _ = async { drop(stop_rx.wait_for(|v| *v).await); } => None,
                 msg = frame_rx.recv() => msg,
             };
             let Some(rgb) = next_msg else {
@@ -1051,7 +1062,7 @@ async fn run_rtsp_camera_worker(
                 metrics.watchdog_restarts += 1;
                 metrics.last_hb_sec = 0.0;
                 tokio::select! {
-                    _ = stop_rx.wait_for(|v| *v) => return,
+                    _ = async { drop(stop_rx.wait_for(|v| *v).await); } => return,
                     _ = tokio::time::sleep(Duration::from_millis(300)) => {}
                 }
             }
@@ -1061,7 +1072,7 @@ async fn run_rtsp_camera_worker(
                 send_camera_offline_heartbeat(&state, &client, cam_id, &reason).await;
                 metrics.last_hb_sec = 0.0;
                 tokio::select! {
-                    _ = stop_rx.wait_for(|v| *v) => return,
+                    _ = async { drop(stop_rx.wait_for(|v| *v).await); } => return,
                     _ = tokio::time::sleep(Duration::from_secs(4)) => {}
                 }
             }
@@ -1070,7 +1081,7 @@ async fn run_rtsp_camera_worker(
                 send_camera_offline_heartbeat(&state, &client, cam_id, &reason).await;
                 metrics.last_hb_sec = 0.0;
                 tokio::select! {
-                    _ = stop_rx.wait_for(|v| *v) => return,
+                    _ = async { drop(stop_rx.wait_for(|v| *v).await); } => return,
                     _ = tokio::time::sleep(Duration::from_secs(30)) => {}
                 }
             }
@@ -1094,10 +1105,10 @@ fn compute_portrait_crop_bounds(frame_w: u32, frame_h: u32, bbox: [f32; 4]) -> O
     let w = frame_w as f32;
     let h = frame_h as f32;
     let side = (bbox[2] - bbox[0]).max(bbox[3] - bbox[1]).max(4.0);
-    // Framing portrait lebar & luas agar rambut, telinga, dagu, dan bahu atas ikut utuh
-    let pad_x = side * 0.75;
-    let pad_top = side * 0.70;
-    let pad_bottom = side * 0.95;
+    // Framing fokus ketat ke wajah (kening/rambut tipis, pipi, dagu) tanpa mengambil badan/dada
+    let pad_x = side * 0.25;
+    let pad_top = side * 0.35;
+    let pad_bottom = side * 0.28;
 
     let x1 = (bbox[0] - pad_x).max(0.0).floor() as u32;
     let y1 = (bbox[1] - pad_top).max(0.0).floor() as u32;
@@ -1191,7 +1202,7 @@ mod tests {
     #[test]
     fn test_portrait_crop_bounds_wide_and_clamped() {
         let bounds = compute_portrait_crop_bounds(1920, 1080, [800.0, 300.0, 1120.0, 620.0]).unwrap();
-        assert_eq!(bounds, (560, 76, 800, 848));
+        assert_eq!(bounds, (720, 188, 480, 522));
     }
 
     #[test]
@@ -1226,6 +1237,11 @@ async fn main() -> anyhow::Result<()> {
     if let Some(msg) = fallback_warn {
         tracing::warn!("{msg}");
     }
+    let scrfd_path = std::env::var("SCRFD_DETECTOR_ONNX")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| format!("{model_dir}/det_10g.onnx"));
     let lmk_path = std::env::var("MEDIAPIPE_LANDMARK_ONNX")
         .ok()
         .filter(|v| !v.trim().is_empty())
@@ -1248,7 +1264,15 @@ async fn main() -> anyhow::Result<()> {
     });
     let face_port = std::env::var("FACE_PORT").unwrap_or_else(|_| "8001".into());
 
-    let pipeline = FacePipeline::load(&det_path, &lmk_path, &arc_path, 4, full_range)?;
+    let pipeline = FacePipeline::load(
+        Some(&scrfd_path),
+        &det_path,
+        &lmk_path,
+        &arc_path,
+        4,
+        full_range,
+    )?;
+    let detector_name = pipeline.detector_name;
     let state = AppState {
         pipeline: Arc::new(Mutex::new(pipeline)),
         gallery: Arc::new(RwLock::new(Vec::new())),
@@ -1289,7 +1313,7 @@ async fn main() -> anyhow::Result<()> {
 
     let addr = format!("127.0.0.1:{face_port}");
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    tracing::info!("face-service-rs (MediaPipe + ArcFace 512-D) listening on http://{addr}");
+    tracing::info!("face-service-rs ({detector_name} + ArcFace 512-D) listening on http://{addr}");
     axum::serve(listener, app).await?;
     Ok(())
 }
