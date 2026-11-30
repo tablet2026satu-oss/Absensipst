@@ -982,7 +982,7 @@ async fn export_wa_csv(State(state): State<AppState>, headers: HeaderMap) -> Res
         .into_response()
 }
 
-pub(crate) async fn process_wa_queue_once(state: &AppState) -> Option<(i64, String)> {
+pub async fn process_wa_queue_once(state: &AppState) -> Option<(i64, String)> {
     let now_wib = JakartaNowParts::now().date_time_str;
     let _ = state.db.reset_wa_quotas_if_due(&now_wib);
 
