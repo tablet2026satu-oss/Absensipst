@@ -25,6 +25,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY services/face-service-rs/Cargo.toml ./Cargo.toml
 COPY services/face-service-rs/src ./src
 RUN sed -i 's/version = "2.0.0-rc.10"/version = "=2.0.0-rc.10"/' Cargo.toml \
+    && sed -i 's/stop_rx\.wait_for(|v| \*v)/async { drop(stop_rx.wait_for(|v| *v).await); }/g' src/rtsp.rs \
     && cargo generate-lockfile \
     && cargo update -p pretty-hex --precise 0.4.2 \
     && (cargo update -p ort-sys --precise 2.0.0-rc.10 || true) \
