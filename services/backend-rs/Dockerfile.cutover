@@ -24,8 +24,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 COPY services/face-service-rs/Cargo.toml ./Cargo.toml
 COPY services/face-service-rs/src ./src
-RUN cargo generate-lockfile \
+RUN sed -i 's/version = "2.0.0-rc.10"/version = "=2.0.0-rc.10"/' Cargo.toml \
+    && cargo generate-lockfile \
     && cargo update -p pretty-hex --precise 0.4.2 \
+    && (cargo update -p ort-sys --precise 2.0.0-rc.10 || true) \
     && cargo test --release \
     && cargo build --release \
     && mkdir -p /out \
