@@ -1332,7 +1332,32 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         assert_eq!(st_body["account"]["status"], "ACTIVE");
 
-        // 4. Test WA di mode non-produksi -> fallback simulasi preview + simpan ke wa_queue
+        // 4a. Pada production_mode = true (default setelah setup), sidecar offline harus ditolak aman (ok = false)
+        let (st, prod_test) = json_of(
+            app.clone()
+                .oneshot(
+                    HttpRequest::post("/api/wa/test")
+                        .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({ "phone": "081200001111", "message": "Halo" }).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(prod_test["ok"], false);
+        assert_eq!(prod_test["simulated"], false);
+        assert!(prod_test["error"].as_str().is_some());
+
+        // 4b. Mode non-produksi -> fallback simulasi preview + simpan ke wa_queue
+        state
+            .db
+            .update_app_settings(json!({ "production_mode": false }))
+            .unwrap();
         let (st, test_body) = json_of(
             app.clone()
                 .oneshot(
