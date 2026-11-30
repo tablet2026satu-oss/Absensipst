@@ -266,15 +266,20 @@ mod tests {
         let stats = compute_face_brightness_stats(&dark_img, [20.0, 20.0, 180.0, 180.0]);
         assert!(is_face_too_dark_or_flat(stats, 48.0));
 
-        // Normal bright varied face should pass
+        // Wajah normal dengan variasi pencahayaan realistis harus lolos
         let mut lit = RgbImage::from_pixel(200, 200, Rgb([145, 118, 102]));
         for y in 40..160 {
             for x in 40..160 {
-                let delta = if (x + y) % 2 == 0 { 22 } else { 0 };
-                lit.put_pixel(x, y, Rgb([140 + delta, 115 + delta, 98 + delta]));
+                let shade = (((y - 40) * 75) / 120) as u8;
+                let cheek = (((x - 40) * 30) / 120) as u8;
+                lit.put_pixel(x, y, Rgb([110 + shade, 88 + shade, 75 + cheek]));
             }
         }
         let lit_stats = compute_face_brightness_stats(&lit, [20.0, 20.0, 180.0, 180.0]);
-        assert!(!is_face_too_dark_or_flat(lit_stats, 48.0));
+        assert!(
+            !is_face_too_dark_or_flat(lit_stats, 48.0),
+            "expected lit face to pass, got {:?}",
+            lit_stats
+        );
     }
 }
