@@ -4,6 +4,7 @@ pub mod clusters;
 pub mod face;
 pub mod master;
 pub mod portal;
+pub mod system;
 
 use std::{
     sync::{atomic::AtomicBool, Arc, Mutex},
@@ -73,6 +74,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(face::router())
         .merge(clusters::router())
         .merge(portal::router())
+        .merge(system::router())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             security_headers_and_csrf,

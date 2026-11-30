@@ -11,6 +11,7 @@ base64 = "0.22"
 calamine = "0.38"
 chrono = { version = "0.4", features = ["clock"] }
 chrono-tz = "0.10"
+flate2 = "1"
 hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 rand = "0.8"

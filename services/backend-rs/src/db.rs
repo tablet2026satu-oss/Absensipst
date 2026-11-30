@@ -156,16 +156,25 @@ pub struct DbPool {
 
 impl DbPool {
     pub fn open(sqlite_path: &Path) -> Result<Self> {
-        if let Some(parent) = sqlite_path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("Gagal membuat folder data {:?}", parent))?;
-        }
+        let conn = init_sqlite_connection(sqlite_path)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            version: Arc::new(AtomicU64::new(1)),
+        })
+    }
+}
 
-        let conn = Connection::open(sqlite_path)
-            .with_context(|| format!("Gagal membuka SQLite {:?}", sqlite_path))?;
+pub(crate) fn init_sqlite_connection(sqlite_path: &Path) -> Result<Connection> {
+    if let Some(parent) = sqlite_path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Gagal membuat folder data {:?}", parent))?;
+    }
 
-        conn.execute_batch(
-            r#"
+    let conn = Connection::open(sqlite_path)
+        .with_context(|| format!("Gagal membuka SQLite {:?}", sqlite_path))?;
+
+    conn.execute_batch(
+        r#"
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             PRAGMA wal_autocheckpoint = 200;
@@ -452,14 +461,12 @@ impl DbPool {
         ensure_column(&conn, "wa_accounts", "gateway_account_id", "INTEGER")?;
         ensure_column(&conn, "wa_accounts", "last_error", "TEXT")?;
 
-        ensure_initial_seed(&conn)?;
+    ensure_initial_seed(&conn)?;
 
-        Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
-            version: Arc::new(AtomicU64::new(1)),
-        })
-    }
+    Ok(conn)
+}
 
+impl DbPool {
     pub fn get_db_version(&self) -> u64 {
         self.version.load(Ordering::Relaxed)
     }
@@ -2211,6 +2218,15 @@ pub(crate) fn merge_and_normalize_settings(raw_json: Option<&str>) -> Value {
             if c % 2 == 0 { c } else { c - 1 }
         };
         let jq = clamp_i64(m.get("capture_jpeg_quality"), 50, 98, 92);
+        let brc = clamp_i64(m.get("backup_retention_count"), 1, 5, 2);
+        let adaptive = m
+            .get("adaptive_threshold_enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let debug_det = m
+            .get("debug_detection")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let prov = normalize_wa_provider(
             m.get("wa_provider").and_then(|v| v.as_str()).unwrap_or("WA_WEB"),
         );
@@ -2219,16 +2235,19 @@ pub(crate) fn merge_and_normalize_settings(raw_json: Option<&str>) -> Value {
         m.insert("match_margin_min".into(), json!(mm));
         m.insert("vote_threshold".into(), json!(vt));
         m.insert("vote_window_sec".into(), json!(vw));
+        m.insert("adaptive_threshold_enabled".into(), json!(adaptive));
         m.insert("threshold_high_quality".into(), json!(thq));
         m.insert("threshold_mid_quality".into(), json!(tmq));
         m.insert("blur_threshold".into(), json!(blur));
         m.insert("max_yaw_deg".into(), json!(yaw));
         m.insert("max_pitch_deg".into(), json!(pitch));
+        m.insert("debug_detection".into(), json!(debug_det));
         m.insert("min_snapshot_quality".into(), json!(msq));
         m.insert("min_face_size".into(), json!(min_fs));
         m.insert("max_face_size".into(), json!(max_fs));
         m.insert("capture_max_width".into(), json!(cw));
         m.insert("capture_jpeg_quality".into(), json!(jq));
+        m.insert("backup_retention_count".into(), json!(brc));
         m.insert("wa_provider".into(), json!(prov));
     }
     base

@@ -154,6 +154,53 @@ async fn main() {
         }
     });
 
+    let maint_state = state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let mut interval = tokio::time::interval(Duration::from_secs(6 * 3600));
+        loop {
+            interval.tick().await;
+            if let Err(err) = maint_state.db.run_storage_cleanup(
+                &maint_state.config.data_dir,
+                &maint_state.config.sqlite_file,
+                false,
+            ) {
+                tracing::error!("[Maintenance] Error cleanup storage: {err}");
+            }
+            let (auto_backup, retention) = maint_state.db.get_backup_settings();
+            if auto_backup {
+                let latest = maint_state
+                    .db
+                    .list_backups(&maint_state.config.data_dir)
+                    .into_iter()
+                    .next();
+                let needs_backup = match latest {
+                    None => true,
+                    Some(b) => chrono::DateTime::parse_from_rfc3339(&b.created_at)
+                        .map(|dt| (chrono::Utc::now() - dt.with_timezone(&chrono::Utc)).num_hours() >= 20)
+                        .unwrap_or(true),
+                };
+                if needs_backup {
+                    match maint_state
+                        .db
+                        .run_compact_backup(&maint_state.config.data_dir, retention)
+                    {
+                        Ok(bk) => {
+                            let bk_name = bk.filename;
+                            let bk_bytes = bk.bytes;
+                            tracing::info!(
+                                "[Backup] Auto-backup harian tersimpan: {bk_name} ({bk_bytes} bytes)"
+                            );
+                        }
+                        Err(err) => {
+                            tracing::error!("[Backup] Error auto-backup harian: {err}");
+                        }
+                    }
+                }
+            }
+        }
+    });
+
     let app = build_router(state);
 
     let listener = tokio::net::TcpListener::bind(&addr)
@@ -161,7 +208,7 @@ async fn main() {
         .unwrap_or_else(|e| panic!("Gagal bind ke {addr}: {e}"));
 
     tracing::info!(
-        "Absensi Backend Rust (Modul 6: Portal Tamu, Kiosk, TTS, Notifikasi & WebSocket /ws) berjalan di http://{addr}"
+        "Absensi Backend Rust (Modul 7: Pengaturan, Mode Produksi, Cleanup Storage, Backup & Restore SQLite) berjalan di http://{addr}"
     );
 
     axum::serve(
