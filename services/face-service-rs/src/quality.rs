@@ -113,11 +113,18 @@ pub fn compute_quality_score(
     frontal_score: f32,
     cfg: &QualityConfig,
 ) -> f32 {
-    let size_norm = (face_size_px / 320.0).clamp(0.0, 1.0);
-    let score = cfg.weight_confidence * confidence
+    let conf = confidence.clamp(0.0, 1.0);
+    let size_norm = (face_size_px / 160.0).clamp(0.0, 1.0);
+    let sharp = sharpness_norm.clamp(0.0, 1.0);
+    let frontal = frontal_score.clamp(0.0, 1.0);
+    let total_w =
+        (cfg.weight_confidence + cfg.weight_size + cfg.weight_sharpness + cfg.weight_frontal)
+            .max(1e-6);
+    let score = (cfg.weight_confidence * conf
         + cfg.weight_size * size_norm
-        + cfg.weight_sharpness * sharpness_norm
-        + cfg.weight_frontal * frontal_score;
+        + cfg.weight_sharpness * sharp
+        + cfg.weight_frontal * frontal)
+        / total_w;
     (score.clamp(0.0, 1.0) * 10000.0).round() / 10000.0
 }
 
@@ -157,5 +164,14 @@ mod tests {
         assert_eq!(resolve_adaptive_threshold(0.65, &cfg), (false, 1.0, "low_quality"));
         assert_eq!(resolve_adaptive_threshold(0.88, &cfg), (true, 0.60, "high_quality"));
         assert_eq!(resolve_adaptive_threshold(0.76, &cfg), (true, 0.75, "mid_quality"));
+    }
+
+    #[test]
+    fn test_compute_quality_score_aligns_with_backend_160px_scale() {
+        let cfg = QualityConfig::default();
+        let q = compute_quality_score(0.86, 140.0, 0.85, 0.90, &cfg);
+        assert!(q >= 0.80, "expected >= 0.80 for 140px CCTV face, got {q}");
+        let (ok, _, _) = resolve_adaptive_threshold(q, &cfg);
+        assert!(ok);
     }
 }

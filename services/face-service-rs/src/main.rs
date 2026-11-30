@@ -14,7 +14,7 @@ use axum::{
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use chrono::Utc;
 use chrono_tz::Asia::Jakarta;
-use image::{imageops::FilterType, DynamicImage, RgbImage};
+use image::{imageops::FilterType, DynamicImage, ImageFormat, Rgb, RgbImage};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock};
 
@@ -43,6 +43,7 @@ struct AppState {
     camera_tasks: Arc<Mutex<HashMap<i64, tokio::sync::watch::Sender<bool>>>>,
     internal_token: String,
     data_dir: PathBuf,
+    debug_dir: PathBuf,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -69,6 +70,7 @@ struct BackendSettings {
     weight_size: f32,
     weight_sharpness: f32,
     weight_frontal: f32,
+    debug_detection: bool,
 }
 
 impl Default for BackendSettings {
@@ -95,6 +97,7 @@ impl Default for BackendSettings {
             weight_size: 0.25,
             weight_sharpness: 0.25,
             weight_frontal: 0.20,
+            debug_detection: false,
         }
     }
 }
@@ -117,6 +120,58 @@ impl From<&BackendSettings> for QualityConfig {
             threshold_high_quality: s.threshold_high_quality,
             threshold_mid_quality: s.threshold_mid_quality,
         }
+    }
+}
+
+struct CameraWorkerMetrics {
+    frames_decoded: u64,
+    raw_faces_seen: u64,
+    dropped_filter: u64,
+    faces_detected_total: u64,
+    matched_dispatched: u64,
+    anonymous_dispatched: u64,
+    watchdog_restarts: u64,
+    last_frame_at: Option<String>,
+    last_face_at: Option<String>,
+    last_detect_at: Option<String>,
+    last_hb_sec: f64,
+    last_stats_flush_sec: f64,
+    last_drop_log_sec: f64,
+    last_debug_png_sec: f64,
+    win_start_wib: String,
+    win_stats: GateDropStats,
+}
+
+impl CameraWorkerMetrics {
+    fn new(now_sec: f64) -> Self {
+        Self {
+            frames_decoded: 0,
+            raw_faces_seen: 0,
+            dropped_filter: 0,
+            faces_detected_total: 0,
+            matched_dispatched: 0,
+            anonymous_dispatched: 0,
+            watchdog_restarts: 0,
+            last_frame_at: None,
+            last_face_at: None,
+            last_detect_at: None,
+            last_hb_sec: 0.0,
+            last_stats_flush_sec: now_sec,
+            last_drop_log_sec: 0.0,
+            last_debug_png_sec: 0.0,
+            win_start_wib: now_wib_str(),
+            win_stats: GateDropStats::default(),
+        }
+    }
+
+    fn accumulate_gate_stats(&mut self, s: &GateDropStats) {
+        self.win_stats.total_raw += s.total_raw;
+        self.win_stats.dropped_confidence += s.dropped_confidence;
+        self.win_stats.dropped_landmark += s.dropped_landmark;
+        self.win_stats.dropped_size += s.dropped_size;
+        self.win_stats.dropped_blur += s.dropped_blur;
+        self.win_stats.dropped_pose += s.dropped_pose;
+        self.win_stats.passed_embedding += s.passed_embedding;
     }
 }
 
@@ -194,6 +249,20 @@ fn decode_image_b64(raw: &str) -> Result<RgbImage, String> {
     Ok(dyn_img.to_rgb8())
 }
 
+fn resolve_debug_detection_dir(data_dir: &Path) -> PathBuf {
+    if let Ok(env_dir) = std::env::var("STORAGE_DEBUG_DIR") {
+        let t = env_dir.trim();
+        if !t.is_empty() {
+            return PathBuf::from(t);
+        }
+    }
+    let app_storage = Path::new("/app/storage");
+    if app_storage.exists() {
+        return app_storage.join("debug_detection");
+    }
+    data_dir.join("../storage/debug_detection")
+}
+
 fn load_internal_token(data_dir: &Path) -> String {
     if let Ok(tok) = std::env::var("INTERNAL_TOKEN") {
         if !tok.trim().is_empty() {
@@ -230,7 +299,7 @@ async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         "ok": true,
         "engine": "MEDIAPIPE_ARCFACE_RUST",
         "model": "mediapipe_blazeface+arcface_512d",
-        "rtsp_ingest": "retina_h264",
+        "rtsp_ingest": "retina_h264+ffmpeg_fallback",
         "landmarker_loaded": has_lmk,
         "rust_accel": true,
         "active_camera_workers": cams,
@@ -296,7 +365,6 @@ async fn enroll_or_embed(
         ));
     }
 
-    // faces sudah terurut oleh analyze_image: terbesar & terbaik berada di indeks 0
     let best = faces.into_iter().next().unwrap();
 
     Ok(Json(serde_json::json!({
@@ -499,6 +567,147 @@ async fn reload_cameras(
     }))
 }
 
+async fn send_online_heartbeat(
+    state: &AppState,
+    client: &reqwest::Client,
+    cam_id: i64,
+    fps: u32,
+    ingest_mode: &str,
+    m: &CameraWorkerMetrics,
+) {
+    let url = state.backend_url.read().await.clone();
+    let res = client
+        .post(format!("{url}/api/internal/cameras/{cam_id}/heartbeat"))
+        .header("X-Internal-Token", &state.internal_token)
+        .json(&serde_json::json!({
+            "online": true,
+            "connected": true,
+            "fps": fps,
+            "ingest_mode": ingest_mode,
+            "frames_decoded": m.frames_decoded,
+            "raw_faces_seen": m.raw_faces_seen,
+            "dropped_filter": m.dropped_filter,
+            "faces_detected_total": m.faces_detected_total,
+            "matched_dispatched": m.matched_dispatched,
+            "anonymous_dispatched": m.anonymous_dispatched,
+            "watchdog_restarts": m.watchdog_restarts,
+            "last_frame_at": m.last_frame_at,
+            "last_face_at": m.last_face_at,
+            "last_detect_at": m.last_detect_at,
+        }))
+        .send()
+        .await;
+    if let Err(e) = res {
+        tracing::debug!("Camera #{cam_id}: heartbeat gagal dikirim: {e}");
+    }
+}
+
+async fn flush_detection_stats_if_due(
+    state: &AppState,
+    client: &reqwest::Client,
+    cam_id: i64,
+    now_sec: f64,
+    m: &mut CameraWorkerMetrics,
+) {
+    if now_sec - m.last_stats_flush_sec < 20.0 {
+        return;
+    }
+    m.last_stats_flush_sec = now_sec;
+    let end_wib = now_wib_str();
+    let start_wib = std::mem::replace(&mut m.win_start_wib, end_wib.clone());
+    let ws = std::mem::take(&mut m.win_stats);
+    if ws.total_raw == 0 {
+        return;
+    }
+
+    let url = state.backend_url.read().await.clone();
+    let res = client
+        .post(format!("{url}/api/internal/detection-stats"))
+        .header("X-Internal-Token", &state.internal_token)
+        .json(&serde_json::json!({
+            "camera_id": cam_id,
+            "window_start": start_wib,
+            "window_end": end_wib,
+            "total_raw": ws.total_raw,
+            "dropped_confidence": ws.dropped_confidence,
+            "dropped_landmark": ws.dropped_landmark,
+            "dropped_size": ws.dropped_size,
+            "dropped_blur": ws.dropped_blur,
+            "dropped_pose": ws.dropped_pose,
+            "passed_embedding": ws.passed_embedding,
+        }))
+        .send()
+        .await;
+    if let Err(e) = res {
+        tracing::debug!("Camera #{cam_id}: gagal mengirim /api/internal/detection-stats: {e}");
+    }
+}
+
+fn draw_rect_outline(img: &mut RgbImage, bbox: [f32; 4], color: Rgb<u8>) {
+    let w = img.width() as i32;
+    let h = img.height() as i32;
+    if w < 4 || h < 4 {
+        return;
+    }
+    let x1 = (bbox[0].floor() as i32).clamp(0, w - 1);
+    let y1 = (bbox[1].floor() as i32).clamp(0, h - 1);
+    let x2 = (bbox[2].ceil() as i32).clamp(x1, w - 1);
+    let y2 = (bbox[3].ceil() as i32).clamp(y1, h - 1);
+    for t in 0..3 {
+        let lx = (x1 + t).clamp(0, w - 1);
+        let rx = (x2 - t).clamp(0, w - 1);
+        let ty = (y1 + t).clamp(0, h - 1);
+        let by = (y2 - t).clamp(0, h - 1);
+        for x in lx..=rx {
+            img.put_pixel(x as u32, ty as u32, color);
+            img.put_pixel(x as u32, by as u32, color);
+        }
+        for y in ty..=by {
+            img.put_pixel(lx as u32, y as u32, color);
+            img.put_pixel(rx as u32, y as u32, color);
+        }
+    }
+}
+
+fn save_debug_detection_png(
+    debug_dir: &Path,
+    cam_id: i64,
+    now_ms: u64,
+    rgb: &RgbImage,
+    bboxes: &[[f32; 4]],
+) {
+    if std::fs::create_dir_all(debug_dir).is_err() {
+        return;
+    }
+    let mut annotated = rgb.clone();
+    for &b in bboxes {
+        draw_rect_outline(&mut annotated, b, Rgb([16, 220, 120]));
+    }
+    let out_path = debug_dir.join(format!("cam{cam_id}_{now_ms}.png"));
+    let _ = annotated.save_with_format(&out_path, ImageFormat::Png);
+
+    // Pertahankan maksimal 30 PNG terbaru di debug_detection
+    if let Ok(rd) = std::fs::read_dir(debug_dir) {
+        let mut files: Vec<(std::time::SystemTime, PathBuf)> = rd
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if p.extension().and_then(|s| s.to_str()) != Some("png") {
+                    return None;
+                }
+                let mtime = e.metadata().ok()?.modified().ok()?;
+                Some((mtime, p))
+            })
+            .collect();
+        if files.len() > 30 {
+            files.sort_by_key(|(t, _)| *t);
+            for (_, p) in files.iter().take(files.len() - 30) {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn process_camera_rgb_frame(
     state: &AppState,
@@ -509,26 +718,13 @@ async fn process_camera_rgb_frame(
     tracker: &mut IoUTracker,
     vote_buf: &mut TrackVoteBuffer,
     client: &reqwest::Client,
-    last_hb: &mut f64,
+    metrics: &mut CameraWorkerMetrics,
 ) {
     let cam_id = cam.id;
     let now_sec = now_epoch_sec();
-    if now_sec - *last_hb >= 15.0 {
-        *last_hb = now_sec;
-        let url = state.backend_url.read().await.clone();
-        let _ = client
-            .post(format!("{url}/api/internal/cameras/{cam_id}/heartbeat"))
-            .header("X-Internal-Token", &state.internal_token)
-            .json(&serde_json::json!({
-                "online": true,
-                "connected": true,
-                "fps": fps,
-                "ingest_mode": ingest_mode,
-                "last_frame_at": now_wib_str()
-            }))
-            .send()
-            .await;
-    }
+    let now_wib = now_wib_str();
+    metrics.frames_decoded += 1;
+    metrics.last_frame_at = Some(now_wib.clone());
 
     let mut cfg = state.quality_cfg.read().await.clone();
     let s_raw_now = state.settings_raw.read().await.clone();
@@ -546,16 +742,78 @@ async fn process_camera_rgb_frame(
     }
 
     let mut stats = GateDropStats::default();
-    let faces = {
+    let analyze_res = {
         let mut pipe = state.pipeline.lock().await;
-        pipe.analyze_image(rgb, &cfg, &mut stats).ok().map(|x| x.0)
-    };
-    let Some(faces) = faces else {
-        return;
+        pipe.analyze_image(rgb, &cfg, &mut stats)
     };
 
-    let valid_faces = rank_largest_and_best_faces(faces, 0.55);
+    metrics.raw_faces_seen += stats.total_raw;
+    let dropped_here = stats.dropped_confidence
+        + stats.dropped_landmark
+        + stats.dropped_size
+        + stats.dropped_blur
+        + stats.dropped_pose;
+    metrics.dropped_filter += dropped_here;
+    metrics.accumulate_gate_stats(&stats);
+
+    let faces = match analyze_res {
+        Ok((f, _)) => f,
+        Err(e) => {
+            tracing::warn!("Camera #{cam_id}: face pipeline error: {e}");
+            flush_detection_stats_if_due(state, client, cam_id, now_sec, metrics).await;
+            if now_sec - metrics.last_hb_sec >= 10.0 {
+                metrics.last_hb_sec = now_sec;
+                send_online_heartbeat(state, client, cam_id, fps, ingest_mode, metrics).await;
+            }
+            return;
+        }
+    };
+
+    if s_raw_now.debug_detection && now_sec - metrics.last_debug_png_sec >= 30.0 {
+        metrics.last_debug_png_sec = now_sec;
+        let boxes_dbg: Vec<[f32; 4]> = faces.iter().map(|f| f.bbox).collect();
+        let dir_dbg = state.debug_dir.clone();
+        let rgb_dbg = rgb.clone();
+        let ts_ms = (now_sec * 1000.0).round() as u64;
+        tokio::task::spawn_blocking(move || {
+            save_debug_detection_png(&dir_dbg, cam_id, ts_ms, &rgb_dbg, &boxes_dbg);
+        });
+    }
+
+    if faces.is_empty() {
+        if stats.total_raw > 0 && now_sec - metrics.last_drop_log_sec >= 15.0 {
+            metrics.last_drop_log_sec = now_sec;
+            tracing::info!(
+                "Camera #{cam_id} ({}x{}, min_face={:.0}px): {} wajah mentah ditolak filter [size={}, blur={}, pose={}, conf={}, lmk={}]",
+                rgb.width(),
+                rgb.height(),
+                cfg.min_face_size,
+                stats.total_raw,
+                stats.dropped_size,
+                stats.dropped_blur,
+                stats.dropped_pose,
+                stats.dropped_confidence,
+                stats.dropped_landmark
+            );
+        }
+        flush_detection_stats_if_due(state, client, cam_id, now_sec, metrics).await;
+        if now_sec - metrics.last_hb_sec >= 10.0 {
+            metrics.last_hb_sec = now_sec;
+            send_online_heartbeat(state, client, cam_id, fps, ingest_mode, metrics).await;
+        }
+        return;
+    }
+
+    metrics.faces_detected_total += faces.len() as u64;
+    metrics.last_face_at = Some(now_wib.clone());
+
+    let valid_faces = rank_largest_and_best_faces(faces, 0.40);
     if valid_faces.is_empty() {
+        flush_detection_stats_if_due(state, client, cam_id, now_sec, metrics).await;
+        if now_sec - metrics.last_hb_sec >= 10.0 {
+            metrics.last_hb_sec = now_sec;
+            send_online_heartbeat(state, client, cam_id, fps, ingest_mode, metrics).await;
+        }
         return;
     }
 
@@ -579,6 +837,15 @@ async fn process_camera_rgb_frame(
         }
         let (adaptive_ok, rec_thresh, _) = resolve_adaptive_threshold(f.quality_score, &cfg);
         if f.quality_score < s_raw_now.min_snapshot_quality || !adaptive_ok {
+            if now_sec - metrics.last_drop_log_sec >= 15.0 {
+                metrics.last_drop_log_sec = now_sec;
+                tracing::info!(
+                    "Camera #{cam_id}: wajah lolos detektor ({:.0}px) ditahan quality gate (score={:.3} < min={:.3})",
+                    f.face_size_px,
+                    f.quality_score,
+                    s_raw_now.min_snapshot_quality
+                );
+            }
             continue;
         }
 
@@ -607,7 +874,8 @@ async fn process_camera_rgb_frame(
         };
 
         tracker.mark_dispatched(tid, now_sec);
-        let snap_name = format!("cam{cam_id}_t{tid}_{}.jpg", now_sec as u64);
+        let now_ms = (now_sec * 1000.0).round() as u64;
+        let snap_name = format!("cam{cam_id}_t{tid}_{now_ms}.jpg");
         let snap_dir = state.data_dir.join("snapshots");
         let _ = std::fs::create_dir_all(&snap_dir);
         save_face_crop(
@@ -617,7 +885,7 @@ async fn process_camera_rgb_frame(
             s_raw_now.capture_jpeg_quality,
         );
 
-        let _ = client
+        let resp = client
             .post(format!("{url}/api/internal/face-event"))
             .header("X-Internal-Token", &state.internal_token)
             .json(&serde_json::json!({
@@ -631,6 +899,53 @@ async fn process_camera_rgb_frame(
             }))
             .send()
             .await;
+
+        match resp {
+            Ok(r) => {
+                let status = r.status();
+                let body = r.json::<serde_json::Value>().await.unwrap_or_default();
+                if status.is_success() {
+                    if body.get("skipped").and_then(|v| v.as_bool()) == Some(true) {
+                        tracing::warn!(
+                            "Camera #{cam_id}: /api/internal/face-event dilewati backend: {}",
+                            body.get("reason").and_then(|v| v.as_str()).unwrap_or("unknown")
+                        );
+                    } else {
+                        metrics.last_detect_at = Some(now_wib_str());
+                        if recognized_id.is_some() {
+                            metrics.matched_dispatched += 1;
+                        } else {
+                            metrics.anonymous_dispatched += 1;
+                        }
+                        tracing::info!(
+                            "Camera #{cam_id}: face-event terkirim (student_id={:?}, cluster_id={}, q={:.3}, sim={:.3})",
+                            recognized_id,
+                            body.get("anonymous_cluster_id")
+                                .and_then(|v| v.as_i64())
+                                .map(|id| id.to_string())
+                                .unwrap_or_else(|| "-".to_string()),
+                            f.quality_score,
+                            m.best_similarity
+                        );
+                    }
+                } else {
+                    tracing::warn!(
+                        "Camera #{cam_id}: /api/internal/face-event HTTP {}: {}",
+                        status.as_u16(),
+                        body
+                    );
+                }
+            }
+            Err(e) => {
+                tracing::warn!("Camera #{cam_id}: gagal kirim /api/internal/face-event: {e}");
+            }
+        }
+    }
+
+    flush_detection_stats_if_due(state, client, cam_id, now_sec, metrics).await;
+    if now_sec - metrics.last_hb_sec >= 10.0 {
+        metrics.last_hb_sec = now_sec;
+        send_online_heartbeat(state, client, cam_id, fps, ingest_mode, metrics).await;
     }
 }
 
@@ -666,25 +981,39 @@ async fn run_rtsp_camera_worker(
         .timeout(Duration::from_secs(4))
         .build()
         .unwrap_or_default();
-    let mut last_hb = 0.0_f64;
+    let mut metrics = CameraWorkerMetrics::new(now_epoch_sec());
+    let mut use_ffmpeg = false;
 
     while !*stop_rx.borrow() {
         let s_raw = state.settings_raw.read().await.clone();
         let req_cap_w = cam.capture_max_width.unwrap_or(s_raw.capture_max_width);
+        let ingest_mode = if use_ffmpeg { "ffmpeg_rtsp" } else { "retina_h264" };
 
         let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<RgbImage>(2);
         let mut producer_stop = stop_rx.clone();
         let rtsp_url_clone = cam.rtsp_url.clone();
         let producer_handle = tokio::spawn(async move {
-            rtsp::run_retina_h264_session(
-                cam_id,
-                &rtsp_url_clone,
-                fps,
-                req_cap_w,
-                &mut producer_stop,
-                frame_tx,
-            )
-            .await
+            if use_ffmpeg {
+                rtsp::run_ffmpeg_rtsp_session(
+                    cam_id,
+                    &rtsp_url_clone,
+                    fps,
+                    req_cap_w,
+                    &mut producer_stop,
+                    frame_tx,
+                )
+                .await
+            } else {
+                rtsp::run_retina_h264_session(
+                    cam_id,
+                    &rtsp_url_clone,
+                    fps,
+                    req_cap_w,
+                    &mut producer_stop,
+                    frame_tx,
+                )
+                .await
+            }
         });
 
         loop {
@@ -699,27 +1028,38 @@ async fn run_rtsp_camera_worker(
                 &state,
                 &cam,
                 fps,
-                "retina_h264",
+                ingest_mode,
                 &rgb,
                 &mut tracker,
                 &mut vote_buf,
                 &client,
-                &mut last_hb,
+                &mut metrics,
             )
             .await;
         }
         drop(frame_rx);
 
         let outcome = producer_handle.await.unwrap_or_else(|e| {
-            rtsp::RetinaOutcome::Reconnect(format!("Retina H.264 worker panic: {e}"))
+            rtsp::RetinaOutcome::Reconnect(format!("RTSP ingest worker panic: {e}"))
         });
 
         match outcome {
             rtsp::RetinaOutcome::Stopped => return,
+            rtsp::RetinaOutcome::FallbackFfmpeg(reason) => {
+                tracing::warn!("Camera #{cam_id}: {reason}");
+                use_ffmpeg = true;
+                metrics.watchdog_restarts += 1;
+                metrics.last_hb_sec = 0.0;
+                tokio::select! {
+                    _ = stop_rx.wait_for(|v| *v) => return,
+                    _ = tokio::time::sleep(Duration::from_millis(300)) => {}
+                }
+            }
             rtsp::RetinaOutcome::Reconnect(reason) => {
-                tracing::warn!("Camera #{cam_id}: {reason}; reconnect Retina H.264 dalam 4 detik...");
+                tracing::warn!("Camera #{cam_id} ({ingest_mode}): {reason}; reconnect dalam 4 detik...");
+                metrics.watchdog_restarts += 1;
                 send_camera_offline_heartbeat(&state, &client, cam_id, &reason).await;
-                last_hb = 0.0;
+                metrics.last_hb_sec = 0.0;
                 tokio::select! {
                     _ = stop_rx.wait_for(|v| *v) => return,
                     _ = tokio::time::sleep(Duration::from_secs(4)) => {}
@@ -728,7 +1068,7 @@ async fn run_rtsp_camera_worker(
             rtsp::RetinaOutcome::UnsupportedCodec(reason) => {
                 tracing::error!("Camera #{cam_id}: {reason}");
                 send_camera_offline_heartbeat(&state, &client, cam_id, &reason).await;
-                last_hb = 0.0;
+                metrics.last_hb_sec = 0.0;
                 tokio::select! {
                     _ = stop_rx.wait_for(|v| *v) => return,
                     _ = tokio::time::sleep(Duration::from_secs(30)) => {}
@@ -851,7 +1191,6 @@ mod tests {
     #[test]
     fn test_portrait_crop_bounds_wide_and_clamped() {
         let bounds = compute_portrait_crop_bounds(1920, 1080, [800.0, 300.0, 1120.0, 620.0]).unwrap();
-        // bbox side = 320 -> pad_x = 240, pad_top = 224, pad_bottom = 304 -> width = 800, height = 848
         assert_eq!(bounds, (560, 76, 800, 848));
     }
 
@@ -897,6 +1236,7 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|| format!("{model_dir}/w600k_r50.onnx"));
 
     let data_dir = PathBuf::from(std::env::var("DATA_DIR").unwrap_or_else(|_| "/app/data".into()));
+    let debug_dir = resolve_debug_detection_dir(&data_dir);
     let internal_token = load_internal_token(&data_dir);
     let backend_url = std::env::var("WEB_BACKEND_URL").unwrap_or_else(|_| {
         format!(
@@ -919,14 +1259,23 @@ async fn main() -> anyhow::Result<()> {
         camera_tasks: Arc::new(Mutex::new(HashMap::new())),
         internal_token,
         data_dir,
+        debug_dir,
     };
 
     let bg_state = state.clone();
     tokio::spawn(async move {
+        let mut startup_fast_retries = 0u32;
         loop {
             sync_gallery_and_settings(&bg_state).await;
             let _ = refresh_camera_workers(&bg_state).await;
-            tokio::time::sleep(Duration::from_secs(30)).await;
+            let (backend_ok, _) = *bg_state.backend_diag.read().await;
+            let delay = if !backend_ok && startup_fast_retries < 15 {
+                startup_fast_retries += 1;
+                Duration::from_secs(2)
+            } else {
+                Duration::from_secs(30)
+            };
+            tokio::time::sleep(delay).await;
         }
     });
 

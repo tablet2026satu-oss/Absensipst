@@ -1,18 +1,23 @@
-use std::time::{Duration, Instant};
+use std::{
+    process::Stdio,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
-use image::{imageops::FilterType, RgbImage};
+use image::{imageops::FilterType, ImageFormat, RgbImage};
 use openh264::decoder::Decoder;
 use openh264::formats::YUVSource;
 use retina::client::{Credentials, PlayOptions, Session, SessionOptions, SetupOptions, Transport};
 use retina::codec::{CodecItem, FrameFormat, ParametersRef};
+use tokio::{io::AsyncReadExt, process::Command};
 use url::Url;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RetinaOutcome {
     Stopped,
     Reconnect(String),
+    FallbackFfmpeg(String),
     UnsupportedCodec(String),
 }
 
@@ -126,6 +131,75 @@ pub fn extradata_to_annex_b(extra_data: &[u8]) -> Vec<u8> {
     avcc_extradata_to_annex_b(extra_data)
 }
 
+pub fn extract_jpeg_frames_from_chunk(buf: &mut Vec<u8>, chunk: &[u8]) -> Vec<Vec<u8>> {
+    buf.extend_from_slice(chunk);
+    let mut frames = Vec::new();
+    let mut search_from = 0usize;
+
+    loop {
+        let Some(soi_rel) = buf[search_from..].windows(2).position(|w| w == [0xFF, 0xD8]) else {
+            if buf.len() > 2 * 1024 * 1024 {
+                buf.clear();
+            }
+            break;
+        };
+        let soi = search_from + soi_rel;
+        if let Some(eoi_rel) = buf[soi + 2..].windows(2).position(|w| w == [0xFF, 0xD9]) {
+            let eoi = soi + 2 + eoi_rel + 2;
+            frames.push(buf[soi..eoi].to_vec());
+            search_from = eoi;
+        } else {
+            if soi > 0 {
+                buf.drain(0..soi);
+            }
+            if buf.len() > 8 * 1024 * 1024 {
+                buf.clear();
+            }
+            return frames;
+        }
+    }
+
+    if search_from > 0 && search_from <= buf.len() {
+        buf.drain(0..search_from);
+    }
+    frames
+}
+
+pub fn is_ffmpeg_unsupported_timeout_option(stderr_txt: &str) -> bool {
+    let low = stderr_txt.to_ascii_lowercase();
+    low.contains("unrecognized option")
+        || low.contains("error splitting the argument list")
+        || low.contains("option stimeout not found")
+        || low.contains("option timeout not found")
+        || low.contains("option rw_timeout not found")
+}
+
+pub fn next_ffmpeg_timeout_flag(current_flag: &str, stderr_txt: &str) -> Option<&'static str> {
+    if !is_ffmpeg_unsupported_timeout_option(stderr_txt) {
+        return None;
+    }
+    match current_flag {
+        "-stimeout" => Some("-timeout"),
+        "-timeout" => Some("-rw_timeout"),
+        _ => None,
+    }
+}
+
+fn resolve_ffmpeg_bin() -> String {
+    if let Ok(bin) = std::env::var("FFMPEG_BIN") {
+        let t = bin.trim();
+        if !t.is_empty() && std::path::Path::new(t).exists() {
+            return t.to_string();
+        }
+    }
+    for cand in ["/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg"] {
+        if std::path::Path::new(cand).exists() {
+            return cand.to_string();
+        }
+    }
+    "ffmpeg".to_string()
+}
+
 pub async fn run_retina_h264_session(
     cam_id: i64,
     rtsp_url: &str,
@@ -171,8 +245,8 @@ pub async fn run_retina_h264_session(
     };
 
     if encoding_name != "h264" {
-        return RetinaOutcome::UnsupportedCodec(format!(
-            "Codec kamera '{encoding_name}' tidak didukung (hanya H.264). Ubah pengaturan kamera CCTV ke H.264."
+        return RetinaOutcome::FallbackFfmpeg(format!(
+            "Codec RTSP '{encoding_name}' bukan H.264; dialihkan otomatis ke FFmpeg decoder"
         ));
     }
 
@@ -208,7 +282,7 @@ pub async fn run_retina_h264_session(
     let mut h264_decoder = match Decoder::new() {
         Ok(d) => Some(d),
         Err(e) => {
-            return RetinaOutcome::Reconnect(format!("Inisialisasi OpenH264 gagal: {e}"));
+            return RetinaOutcome::FallbackFfmpeg(format!("Inisialisasi OpenH264 gagal: {e}"));
         }
     };
 
@@ -220,6 +294,10 @@ pub async fn run_retina_h264_session(
     let mut skipped_before_keyframe: u32 = 0;
     let mut sent_extradata = false;
     let mut pending_new_params = false;
+    let mut video_packets_seen: u64 = 0;
+    let mut decode_errors: u64 = 0;
+    let mut frames_decoded: u64 = 0;
+    let session_started = Instant::now();
 
     loop {
         tokio::select! {
@@ -242,10 +320,11 @@ pub async fn run_retina_h264_session(
                     continue;
                 };
 
+                video_packets_seen += 1;
                 pending_new_params |= frame.has_new_parameters();
 
                 if !seen_keyframe {
-                    if frame.is_random_access_point() || skipped_before_keyframe >= 90 {
+                    if frame.is_random_access_point() || skipped_before_keyframe >= 60 {
                         seen_keyframe = true;
                     } else {
                         skipped_before_keyframe += 1;
@@ -284,32 +363,44 @@ pub async fn run_retina_h264_session(
                         }
                     }
                     let mut latest_rgb: Option<RgbImage> = None;
+                    let mut ok_count: u64 = 0;
+                    let mut err_count: u64 = 0;
                     for nal in openh264::nal_units(&payload) {
-                        if let Ok(Some(yuv)) = dec.decode(nal) {
-                            if should_emit {
-                                let (w, h) = yuv.dimensions();
-                                if w > 0 && h > 0 {
-                                    let mut rgb_raw = vec![0_u8; yuv.rgb8_len()];
-                                    yuv.write_rgb8(&mut rgb_raw);
-                                    if let Some(img) =
-                                        RgbImage::from_raw(w as u32, h as u32, rgb_raw)
-                                    {
-                                        latest_rgb = Some(downscale_rgb_if_needed(
-                                            img,
-                                            capture_max_width,
-                                        ));
+                        match dec.decode(nal) {
+                            Ok(Some(yuv)) => {
+                                ok_count += 1;
+                                if should_emit {
+                                    let (w, h) = yuv.dimensions();
+                                    if w > 0 && h > 0 {
+                                        let mut rgb_raw = vec![0_u8; yuv.rgb8_len()];
+                                        yuv.write_rgb8(&mut rgb_raw);
+                                        if let Some(img) =
+                                            RgbImage::from_raw(w as u32, h as u32, rgb_raw)
+                                        {
+                                            latest_rgb = Some(downscale_rgb_if_needed(
+                                                img,
+                                                capture_max_width,
+                                            ));
+                                        }
                                     }
                                 }
                             }
+                            Ok(None) => {}
+                            Err(_) => {
+                                err_count += 1;
+                            }
                         }
                     }
-                    (dec, latest_rgb)
+                    (dec, latest_rgb, ok_count, err_count)
                 })
                 .await;
 
                 match decode_res {
-                    Ok((dec, maybe_rgb)) => {
+                    Ok((dec, maybe_rgb, ok_cnt, err_cnt)) => {
                         h264_decoder = Some(dec);
+                        frames_decoded += ok_cnt;
+                        decode_errors += err_cnt;
+
                         if let Some(rgb) = maybe_rgb {
                             last_emit = Some(now);
                             if let Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) =
@@ -317,6 +408,16 @@ pub async fn run_retina_h264_session(
                             {
                                 return RetinaOutcome::Stopped;
                             }
+                        } else if frames_decoded == 0
+                            && ((video_packets_seen >= 35
+                                && decode_errors > 0
+                                && session_started.elapsed() >= Duration::from_secs(6))
+                                || (video_packets_seen >= 60
+                                    && session_started.elapsed() >= Duration::from_secs(10)))
+                        {
+                            return RetinaOutcome::FallbackFfmpeg(format!(
+                                "OpenH264 gagal mendekode H.264 profil Main/High (paket={video_packets_seen}, decode_err={decode_errors}); beralih ke FFmpeg"
+                            ));
                         }
                     }
                     Err(e) => {
@@ -328,6 +429,170 @@ pub async fn run_retina_h264_session(
             }
         }
     }
+}
+
+pub async fn run_ffmpeg_rtsp_session(
+    cam_id: i64,
+    rtsp_url: &str,
+    fps: u32,
+    capture_max_width: u32,
+    stop_rx: &mut tokio::sync::watch::Receiver<bool>,
+    frame_tx: tokio::sync::mpsc::Sender<RgbImage>,
+) -> RetinaOutcome {
+    if *stop_rx.borrow() {
+        return RetinaOutcome::Stopped;
+    }
+
+    let ffmpeg_bin = resolve_ffmpeg_bin();
+    let fps_clamped = fps.clamp(1, 15);
+    let vf_arg = if capture_max_width > 0 {
+        let max_w = capture_max_width.max(320);
+        format!("fps={fps_clamped},scale='min({max_w},iw)':-2")
+    } else {
+        format!("fps={fps_clamped}")
+    };
+
+    let mut timeout_flag = "-stimeout".to_string();
+
+    for _attempt in 0..3 {
+        if *stop_rx.borrow() {
+            return RetinaOutcome::Stopped;
+        }
+
+        let mut cmd = Command::new(&ffmpeg_bin);
+        cmd.args([
+            "-hide_banner",
+            "-loglevel",
+            "warning",
+            "-rtsp_transport",
+            "tcp",
+            &timeout_flag,
+            "10000000",
+            "-fflags",
+            "nobuffer",
+            "-flags",
+            "low_delay",
+            "-i",
+            rtsp_url,
+            "-an",
+            "-sn",
+            "-dn",
+            "-vf",
+            &vf_arg,
+            "-q:v",
+            "4",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "mjpeg",
+            "pipe:1",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                return RetinaOutcome::Reconnect(format!(
+                    "Gagal menjalankan FFmpeg ({ffmpeg_bin}): {e}"
+                ));
+            }
+        };
+
+        tracing::info!("Camera #{cam_id}: terhubung via FFmpeg RTSP fallback (flag={timeout_flag}, fps={fps_clamped})");
+
+        let Some(mut stdout) = child.stdout.take() else {
+            let _ = child.kill().await;
+            return RetinaOutcome::Reconnect("FFmpeg stdout pipe tidak tersedia".into());
+        };
+        let stderr_opt = child.stderr.take();
+        let stderr_task = tokio::spawn(async move {
+            let mut acc = String::new();
+            if let Some(mut se) = stderr_opt {
+                let mut buf = [0_u8; 2048];
+                while let Ok(n) = se.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    acc.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if acc.len() > 2048 {
+                        let start = acc.len() - 1024;
+                        acc = acc[start..].to_string();
+                    }
+                }
+            }
+            acc
+        });
+
+        let mut jpeg_buf = Vec::with_capacity(128 * 1024);
+        let mut read_buf = [0_u8; 32 * 1024];
+        let mut got_any_frame = false;
+
+        loop {
+            tokio::select! {
+                _ = stop_rx.wait_for(|v| *v) => {
+                    let _ = child.kill().await;
+                    return RetinaOutcome::Stopped;
+                }
+                read_res = tokio::time::timeout(Duration::from_secs(20), stdout.read(&mut read_buf)) => {
+                    match read_res {
+                        Ok(Ok(0)) => break,
+                        Ok(Ok(n)) => {
+                            let jpegs = extract_jpeg_frames_from_chunk(&mut jpeg_buf, &read_buf[..n]);
+                            for jpg in jpegs {
+                                got_any_frame = true;
+                                let rgb_res = tokio::task::spawn_blocking(move || {
+                                    image::load_from_memory_with_format(&jpg, ImageFormat::Jpeg)
+                                        .ok()
+                                        .map(|dyn_img| downscale_rgb_if_needed(dyn_img.to_rgb8(), capture_max_width))
+                                })
+                                .await;
+                                if let Ok(Some(rgb)) = rgb_res {
+                                    if let Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) =
+                                        frame_tx.try_send(rgb)
+                                    {
+                                        let _ = child.kill().await;
+                                        return RetinaOutcome::Stopped;
+                                    }
+                                }
+                            }
+                        }
+                        Ok(Err(e)) => {
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                            return RetinaOutcome::Reconnect(format!("FFmpeg stdout read error: {e}"));
+                        }
+                        Err(_) => {
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                            return RetinaOutcome::Reconnect("FFmpeg RTSP tidak menerima frame selama 20s".into());
+                        }
+                    }
+                }
+            }
+        }
+
+        let _ = child.wait().await;
+        let stderr_tail = stderr_task.await.unwrap_or_default();
+        if !got_any_frame {
+            if let Some(next_flag) = next_ffmpeg_timeout_flag(&timeout_flag, &stderr_tail) {
+                timeout_flag = next_flag.to_string();
+                continue;
+            }
+        }
+        let reason = stderr_tail
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .map(str::trim)
+            .unwrap_or("FFmpeg RTSP stream berhenti")
+            .to_string();
+        return RetinaOutcome::Reconnect(reason);
+    }
+
+    RetinaOutcome::Reconnect("FFmpeg fallback gagal setelah mencoba semua opsi timeout".into())
 }
 
 #[cfg(test)]
@@ -369,7 +634,6 @@ mod tests {
 
     #[test]
     fn test_avcc_extradata_to_annex_b_parses_sps_and_pps() {
-        // AVCDecoderConfigurationRecord: 1 SPS (3 bytes) + 1 PPS (2 bytes)
         let avcc = [
             0x01, 0x64, 0x00, 0x28, 0xFF, // header
             0xE1, 0x00, 0x03, 0x67, 0x64, 0x00, // 1 SPS
@@ -389,5 +653,32 @@ mod tests {
     fn test_extradata_to_annex_b_preserves_existing_annex_b() {
         let annex = [0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x00, 0x00, 0x01, 0x68, 0xCE];
         assert_eq!(extradata_to_annex_b(&annex), annex.to_vec());
+    }
+
+    #[test]
+    fn test_extract_jpeg_frames_and_timeout_flag_cascade() {
+        let mut buf = Vec::new();
+        assert!(extract_jpeg_frames_from_chunk(&mut buf, &[0x12, 0xFF, 0xD8, 0xAA]).is_empty());
+        let out = extract_jpeg_frames_from_chunk(
+            &mut buf,
+            &[0xBB, 0xFF, 0xD9, 0xFF, 0xD8, 0x11, 0x22, 0xFF, 0xD9],
+        );
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0], vec![0xFF, 0xD8, 0xAA, 0xBB, 0xFF, 0xD9]);
+        assert_eq!(out[1], vec![0xFF, 0xD8, 0x11, 0x22, 0xFF, 0xD9]);
+        assert!(buf.is_empty());
+
+        assert_eq!(
+            next_ffmpeg_timeout_flag("-stimeout", "Option stimeout not found."),
+            Some("-timeout")
+        );
+        assert_eq!(
+            next_ffmpeg_timeout_flag("-timeout", "Unrecognized option 'timeout'."),
+            Some("-rw_timeout")
+        );
+        assert_eq!(
+            next_ffmpeg_timeout_flag("-rw_timeout", "Unrecognized option 'rw_timeout'."),
+            None
+        );
     }
 }

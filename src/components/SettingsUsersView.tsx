@@ -325,7 +325,7 @@ export const SettingsUsersView: React.FC<SettingsUsersViewProps> = ({
 
           <div className="field-group">
             <label htmlFor="set-min-face" className="block text-xs text-slate-600 mb-1">
-              Ukuran Wajah Minimal (Start 320 px — Terbesar &amp; Terbaik)
+              Ukuran Wajah Minimal Global (px)
             </label>
             <input
               id="set-min-face"
@@ -337,7 +337,7 @@ export const SettingsUsersView: React.FC<SettingsUsersViewProps> = ({
               className="w-full border border-slate-300 rounded px-2.5 py-1.5 text-xs font-mono"
             />
             <div className="flex flex-wrap gap-1 mt-1.5">
-              {[320, 400, 480, 640].map((px) => (
+              {[120, 160, 220, 320, 400, 480].map((px) => (
                 <button
                   key={`global-min-${px}`}
                   type="button"
@@ -351,6 +351,9 @@ export const SettingsUsersView: React.FC<SettingsUsersViewProps> = ({
                   {px} px
                 </button>
               ))}
+            </div>
+            <div className="text-[11px] text-slate-500 mt-1">
+              Gerbang jarak 2–4m CCTV 1080p disarankan 120–160 px; jarak dekat (&lt;1m) gunakan 320+ px.
             </div>
             {(() => {
               const previewCal = computeCalibratedMinFacePx({

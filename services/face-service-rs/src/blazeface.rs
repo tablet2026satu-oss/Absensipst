@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use image::{imageops::FilterType, RgbImage};
 use ndarray::Array4;
 use ort::{session::Session, value::Tensor};
@@ -46,7 +46,7 @@ impl BlazeFaceDetector {
         })
     }
 
-    /// Deteksi wajah pada frame dengan tiling horizontal opsional untuk frame CCTV lebar (> 768px)
+    /// Deteksi wajah pada frame CCTV resolusi tinggi dengan overlapping multi-tile agar wajah jarak 2-5m tetap terdeteksi
     pub fn detect(&mut self, img: &RgbImage, min_conf: f32) -> Result<Vec<BlazeFaceDetection>> {
         let w = img.width();
         let h = img.height();
@@ -86,7 +86,8 @@ impl BlazeFaceDetector {
         let pad_y = ((self.input_size - new_h) / 2) as f32;
 
         let resized = image::imageops::resize(img, new_w, new_h, FilterType::CatmullRom);
-        let mut input = Array4::<f32>::zeros((1, 3, self.input_size as usize, self.input_size as usize));
+        let mut input =
+            Array4::<f32>::zeros((1, 3, self.input_size as usize, self.input_size as usize));
         for y in 0..new_h {
             for x in 0..new_w {
                 let p = resized.get_pixel(x, y).0;
@@ -103,13 +104,32 @@ impl BlazeFaceDetector {
         let tensor = Tensor::from_array(input)?;
         let outputs = self.session.run(ort::inputs![tensor])?;
 
-        // MediaPipe BlazeFace ONNX standard outputs: [boxes (1, N, 16), scores (1, N, 1)]
-        let (box_shape, box_data) = outputs[0].try_extract_tensor::<f32>()?;
-        let (_, score_data) = outputs[1].try_extract_tensor::<f32>()?;
+        // Cari tensor regressors (*, N, 16) dan scores (*, N, 1) secara dinamis
+        let mut box_idx: Option<usize> = None;
+        let mut score_idx: Option<usize> = None;
+        for i in 0..outputs.len() {
+            if let Ok((shape, _)) = outputs[i].try_extract_tensor::<f32>() {
+                let last_dim = shape.last().copied().unwrap_or(0);
+                if last_dim == 16 && box_idx.is_none() {
+                    box_idx = Some(i);
+                } else if last_dim == 1 && score_idx.is_none() {
+                    score_idx = Some(i);
+                }
+            }
+        }
+
+        let b_idx = box_idx.unwrap_or(0);
+        let s_idx = score_idx.unwrap_or_else(|| if b_idx == 0 { 1 } else { 0 });
+        if b_idx >= outputs.len() || s_idx >= outputs.len() {
+            return Err(anyhow!("Output tensor BlazeFace ONNX tidak lengkap"));
+        }
+
+        let (box_shape, box_data) = outputs[b_idx].try_extract_tensor::<f32>()?;
+        let (_, score_data) = outputs[s_idx].try_extract_tensor::<f32>()?;
 
         let num_anchors = score_data.len().min(self.anchors.len());
-        let stride = if box_shape.len() >= 3 {
-            box_shape[box_shape.len() - 1] as usize
+        let stride = if let Some(&d) = box_shape.last() {
+            (d as usize).max(16)
         } else {
             16
         };
@@ -192,19 +212,49 @@ fn generate_blazeface_full_range_anchors(input_size: u32) -> Vec<Anchor> {
     anchors
 }
 
-fn build_detector_tiles(w: u32, h: u32) -> Vec<(u32, u32, u32, u32)> {
-    if w <= 768 {
+pub fn build_detector_tiles(w: u32, h: u32) -> Vec<(u32, u32, u32, u32)> {
+    if w <= 768 && h <= 768 {
         return vec![(0, 0, w, h)];
     }
-    let tile_w = ((w as f32) * 0.58).round().max(320.0).min(w as f32) as u32;
-    if tile_w >= w {
-        return vec![(0, 0, w, h)];
+
+    let mut tiles = vec![(0, 0, w, h)];
+
+    if w >= 1280 || h >= 900 {
+        // Overlapping 3x2 grid (~27% horizontal overlap, ~24% vertical overlap)
+        let tw = ((w as f32) * 0.45).round().max(320.0).min(w as f32) as u32;
+        let th = ((h as f32) * 0.62).round().max(240.0).min(h as f32) as u32;
+        let xs = if tw < w {
+            let mid = (w - tw) / 2;
+            vec![0, mid, w - tw]
+        } else {
+            vec![0]
+        };
+        let ys = if th < h { vec![0, h - th] } else { vec![0] };
+        for &y in &ys {
+            for &x in &xs {
+                let candidate = (x, y, tw, th);
+                if !tiles.contains(&candidate) {
+                    tiles.push(candidate);
+                }
+            }
+        }
+        return tiles;
     }
-    if w >= 1280 {
-        // Jalankan full-frame untuk wajah besar di tengah sekaligus 2 tile horizontal untuk sisi kiri/kanan sebelum NMS
-        return vec![(0, 0, w, h), (0, 0, tile_w, h), (w - tile_w, 0, tile_w, h)];
+
+    // HD / intermediate width (769..1279): overlapping 2x2 grid
+    let tw = ((w as f32) * 0.58).round().max(320.0).min(w as f32) as u32;
+    let th = ((h as f32) * 0.62).round().max(240.0).min(h as f32) as u32;
+    let xs = if tw < w { vec![0, w - tw] } else { vec![0] };
+    let ys = if th < h { vec![0, h - th] } else { vec![0] };
+    for &y in &ys {
+        for &x in &xs {
+            let candidate = (x, y, tw, th);
+            if !tiles.contains(&candidate) {
+                tiles.push(candidate);
+            }
+        }
     }
-    vec![(0, 0, tile_w, h), (w - tile_w, 0, tile_w, h)]
+    tiles
 }
 
 fn nms_detections(mut dets: Vec<BlazeFaceDetection>, iou_thresh: f32) -> Vec<BlazeFaceDetection> {
@@ -237,4 +287,20 @@ fn nms_detections(mut dets: Vec<BlazeFaceDetection>, iou_thresh: f32) -> Vec<Bla
         }
     }
     kept
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_build_detector_tiles_covers_fullhd_with_3x2_overlap() {
+        let tiles = build_detector_tiles(1920, 1080);
+        assert_eq!(tiles.len(), 7); // 1 full-frame + 6 (3x2) overlapping tiles
+        assert_eq!(tiles[0], (0, 0, 1920, 1080));
+        // Ensure right & bottom edges are fully covered
+        assert!(tiles.iter().any(|&(x, y, tw, th)| x + tw == 1920 && y + th == 1080));
+        // Ensure small width uses 1 tile
+        assert_eq!(build_detector_tiles(640, 480), vec![(0, 0, 640, 480)]);
+    }
 }

@@ -71,16 +71,33 @@ impl MediaPipeLandmarker {
 
         let tensor = Tensor::from_array(input)?;
         let outputs = session.run(ort::inputs![tensor])?;
-        let (_, lm_data) = outputs[0].try_extract_tensor::<f32>()?;
 
-        // MediaPipe FaceMesh 468 landmark x 3 (x, y, z) dalam ruang 192x192
-        if lm_data.len() < 468 * 3 {
-            return Ok(blazeface_kps6_to_arcface5(blazeface_kps6));
+        // Cari tensor output FaceMesh dengan >= 468 * 3 koordinat secara dinamis
+        let mut lm_data_vec: Option<Vec<f32>> = None;
+        for i in 0..outputs.len() {
+            if let Ok((_, data)) = outputs[i].try_extract_tensor::<f32>() {
+                if data.len() >= 468 * 3 {
+                    lm_data_vec = Some(data.to_vec());
+                    break;
+                }
+            }
         }
+        let Some(lm_data) = lm_data_vec else {
+            return Ok(blazeface_kps6_to_arcface5(blazeface_kps6));
+        };
+
+        // Deteksi otomatis skala output model ([0..1] ter-normalisasi vs [0..192] piksel)
+        let mut max_coord = 0.0_f32;
+        for idx in [1_usize, 33, 61, 133, 263, 291, 362] {
+            max_coord = max_coord
+                .max(lm_data[idx * 3].abs())
+                .max(lm_data[idx * 3 + 1].abs());
+        }
+        let denom = if max_coord <= 2.0 { 1.0 } else { 192.0 };
 
         let pt = |idx: usize| -> [f32; 2] {
-            let nx = (lm_data[idx * 3] / 192.0).clamp(0.0, 1.0);
-            let ny = (lm_data[idx * 3 + 1] / 192.0).clamp(0.0, 1.0);
+            let nx = (lm_data[idx * 3] / denom).clamp(0.0, 1.0);
+            let ny = (lm_data[idx * 3 + 1] / denom).clamp(0.0, 1.0);
             [rx1 + nx * (rw as f32), ry1 + ny * (rh as f32)]
         };
 
@@ -98,8 +115,28 @@ impl MediaPipeLandmarker {
         let mouth_left = pt(61);
         let mouth_right = pt(291);
 
-        Ok([left_eye, right_eye, nose_tip, mouth_left, mouth_right])
+        let lm5 = [left_eye, right_eye, nose_tip, mouth_left, mouth_right];
+        if !are_5_landmarks_valid(&lm5) {
+            return Ok(blazeface_kps6_to_arcface5(blazeface_kps6));
+        }
+
+        Ok(lm5)
     }
+}
+
+pub fn are_5_landmarks_valid(lm5: &[[f32; 2]; 5]) -> bool {
+    let left_eye = lm5[0];
+    let right_eye = lm5[1];
+    let mouth_l = lm5[3];
+    let mouth_r = lm5[4];
+    let all_finite = lm5
+        .iter()
+        .all(|p| p[0].is_finite() && p[1].is_finite());
+    let inter_eye = (right_eye[0] - left_eye[0]).hypot(right_eye[1] - left_eye[1]);
+    all_finite
+        && left_eye[0] < right_eye[0]
+        && inter_eye >= 4.0
+        && mouth_l[0] <= mouth_r[0]
 }
 
 /// Konversi 6 keypoint BlazeFace -> 5 titik ArcFace (estimasi sudut bibir dari vektor antar-mata)
@@ -117,4 +154,24 @@ pub fn blazeface_kps6_to_arcface5(kps6: &[[f32; 2]; 6]) -> [[f32; 2]; 5] {
     let mouth_right = [mouth_c[0] + 0.42 * dx, mouth_c[1] + 0.42 * dy];
 
     [eye_left, eye_right, nose, mouth_left, mouth_right]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_blazeface_kps6_fallback_produces_valid_5_landmarks() {
+        let kps6 = [
+            [100.0, 120.0],
+            [160.0, 120.0],
+            [130.0, 150.0],
+            [130.0, 180.0],
+            [70.0, 130.0],
+            [190.0, 130.0],
+        ];
+        let lm5 = blazeface_kps6_to_arcface5(&kps6);
+        assert!(are_5_landmarks_valid(&lm5));
+        assert!(lm5[3][0] < lm5[4][0]);
+    }
 }

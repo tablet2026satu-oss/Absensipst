@@ -608,19 +608,19 @@ export const CamerasGatesView: React.FC<CamerasGatesViewProps> = ({
                         onChange={(e) => setCalFacePx(Number(e.target.value))}
                         className="w-24 border border-slate-300 rounded px-2.5 py-1 text-xs font-mono bg-white font-semibold"
                       />
-                      <span className="text-xs font-mono text-slate-500">px (Start 320+)</span>
+                      <span className="text-xs font-mono text-slate-500">px (CCTV 2-4m: 120–160)</span>
                     </div>
                     <input
                       aria-label="Slider Bounding Wajah px"
                       type="range"
-                      min="120"
+                      min="64"
                       max={Math.max(640, Math.min(1400, calStats.cameraHeight))}
-                      value={Math.min(1400, Math.max(120, calFacePx || 320))}
+                      value={Math.min(1400, Math.max(64, calFacePx || 160))}
                       onChange={(e) => setCalFacePx(Number(e.target.value))}
                       className="w-full accent-blue-700"
                     />
                     <div className="flex flex-wrap gap-1.5">
-                      {[320, 400, 480, 640, 800].map((px) => (
+                      {[120, 160, 220, 320, 480].map((px) => (
                         <button
                           key={px}
                           type="button"
