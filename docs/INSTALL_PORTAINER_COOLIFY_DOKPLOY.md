@@ -1,6 +1,6 @@
 # Manual Instalasi — Panel Docker VPS (Portainer, Coolify & Dokploy)
 
-Panduan deploy **Absensi SMK Face AI** menggunakan panel manajemen Docker modern (**Portainer**, **Coolify**, dan **Dokploy**). Seluruh panel ini membuild `Dockerfile` All-in-One ramping (~500 MB) yang sudah mencakup Node.js 24, Built-in Baileys WA Web, Static FFmpeg, Rust Face AI, dan Piper TTS Indonesia.
+Panduan deploy **Absensi SMK Face AI** menggunakan panel manajemen Docker modern (**Portainer**, **Coolify**, dan **Dokploy**). Seluruh panel ini membuild `Dockerfile` Full-Rust All-in-One (`absensi-backend-rs` + `face-service-rs` + `wa-sidecar` + Model ONNX MediaPipe/ArcFace + Piper TTS + FFmpeg + `ping`/`dnsutils`).
 
 ---
 
@@ -8,16 +8,18 @@ Panduan deploy **Absensi SMK Face AI** menggunakan panel manajemen Docker modern
 
 1. Buka **Portainer -> Environments -> Stacks -> + Add stack**.
 2. Beri nama stack, misalnya `absensi-smk`.
-3. Pilih **Build method**: **Repository** (Git) atau **Web editor** (jika memakai image yang sudah dibuild di host):
-   - Jika **Repository**:
-     - **Repository URL**: URL repo GitHub/GitLab Anda
-     - **Reference**: `refs/heads/main`
-     - **Compose path**: `docker-compose.yml`
-4. Tambahkan **Environment variables** (opsional):
+3. Pilih **Build method**: **Repository** (Git):
+   - **Repository URL**: URL repo GitHub/GitLab Anda
+   - **Reference**: `refs/heads/main`
+   - **Compose path**: `docker-compose.yml`
+4. Tambahkan **Environment variables** (atau unggah isi `.env.example`):
+   - `BIND_HOST=0.0.0.0`
    - `HOST_PORT=3080`
+   - `TZ=Asia/Jakarta`
+   - `BLAZEFACE_FULL_RANGE=0`
 5. Klik **Deploy the stack**.
-6. Volume persisten otomatis terpasang di folder host `./data` dan `./storage` (atau ganti ke named volumes `absensi_data:/app/data` dan `absensi_storage:/app/storage` bila memakai Portainer di Docker Swarm/remote host).
-7. Arahkan Nginx/NPM (*Nginx Proxy Manager*) ke `http://<IP_HOST>:3080` dengan **Websockets Support ON** dan **Block Common Exploits** sesuai kebutuhan.
+6. Volume persisten otomatis terpasang di `./data` (`/app/data`) dan `./storage` (`/app/storage`).
+7. Arahkan Nginx/NPM (*Nginx Proxy Manager*) ke `http://<IP_HOST>:3080` dengan **Websockets Support ON**.
 
 ---
 
@@ -32,18 +34,19 @@ Panduan deploy **Absensi SMK Face AI** menggunakan panel manajemen Docker modern
    - Volume 1: Name `absensi-data` -> Destination Path: `/app/data`
    - Volume 2: Name `absensi-storage` -> Destination Path: `/app/storage`
 4. Buka tab **Environment Variables**, pastikan minimal:
-   - `TZ=Asia/Jakarta`
-   - `NODE_ENV=production`
-   - `PORT=80`
-   - `APP_URL=https://absensi.sekolah.sch.id` *(sesuai domain Anda)*
+   ```env
+   TZ=Asia/Jakarta
+   HOST=0.0.0.0
+   RUST_BACKEND_PORT=80
+   RUST_LOG=absensi_backend_rs=info
+   BLAZEFACE_FULL_RANGE=0
+   ```
 5. Di tab **Domains**, isi `https://absensi.sekolah.sch.id` (Coolify Traefik otomatis mengurus SSL Let's Encrypt & WebSocket).
 6. Buka tab **Healthcheck**:
    - Enabled: **Yes**
    - Path: `/api/health`
    - Port: `80`
 7. Klik **Deploy**.
-
-> **Penting:** Untuk akses kamera RTSP lokal sekolah dari VPS cloud, pastikan kamera RTSP dapat dijangkau lewat VPN/WireGuard/port forwarding ke container, atau deploy Coolify di server lokal sekolah (LAN).
 
 ---
 
@@ -57,19 +60,20 @@ Panduan deploy **Absensi SMK Face AI** menggunakan panel manajemen Docker modern
 3. Buka tab **Advanced -> Volumes** dan tambahkan:
    - Type `Volume` -> Volume Name `absensi_data` -> Mount Path `/app/data`
    - Type `Volume` -> Volume Name `absensi_storage` -> Mount Path `/app/storage`
-4. Buka tab **Environment** dan isi:
+4. Buka tab **Environment** dan isi sesuai `.env.example`:
    ```env
    TZ=Asia/Jakarta
-   NODE_ENV=production
-   PORT=80
-   APP_URL=https://absensi.sekolah.sch.id
+   HOST=0.0.0.0
+   RUST_BACKEND_PORT=80
+   RUST_LOG=absensi_backend_rs=info
+   BLAZEFACE_FULL_RANGE=0
    ```
 5. Buka tab **Domains**, tambah domain `absensi.sekolah.sch.id`, Container Port `80`, aktifkan **HTTPS (Let's Encrypt)**.
-6. Klik **Deploy** dan pantau **Logs** hingga muncul server listening di port `80` dan healthcheck `/api/health` hijau.
+6. Klik **Deploy** dan pantau **Logs** hingga ketiga service (`absensi-backend-rs`, `wa-sidecar`, `rust-face-service`) berjalan dan healthcheck `/api/health` hijau.
 
 ---
 
-## Tips Kamera RTSP Sekolah
+## Tips Kamera RTSP & Jaringan Sekolah
 
-- **Server di LAN Sekolah (On-Premise):** Gunakan mode `network_mode: host` (opsional di Docker Compose) bila kamera memakai multicast/subnet khusus, atau cukup bridge default jika kamera RTSP dapat diakses lewat IP LAN.
-- **Server di Cloud VPS:** Gunakan tunnel **WireGuard / ZeroTier / Tailscale** dari router mikrotik sekolah ke VPS agar stream RTSP (`rtsp://...`) tetap terenkripsi dan stabil tanpa membuka port RTSP langsung ke internet publik.
+- **Server di LAN Sekolah (On-Premise):** Gunakan `network_mode: host` di Compose bila kamera RTSP berada di VLAN/subnet lokal khusus.
+- **Server di Cloud VPS:** Gunakan tunnel **WireGuard / ZeroTier / Tailscale** dari router sekolah ke VPS agar stream RTSP (`rtsp://...`) tetap aman tanpa membuka port RTSP langsung ke internet publik.

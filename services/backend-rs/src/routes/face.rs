@@ -41,7 +41,7 @@ use crate::{
 };
 
 const FACE_OFFLINE_MSG: &str =
-    "Engine AI Wajah Rust (MediaPipe + ArcFace 512-D) sedang offline. Jalankan \"npm run setup:school\" atau aktifkan docker-compose.face.yml.";
+    "Engine AI Wajah Rust (MediaPipe + ArcFace 512-D) sedang offline atau masih memuat model ONNX. Periksa log service rust-face-service di dalam container (supervisorctl status).";
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -459,6 +459,26 @@ async fn run_ffmpeg_probe_capture(
     }
 }
 
+pub fn is_ffmpeg_unsupported_timeout_option(stderr_txt: &str) -> bool {
+    let low = stderr_txt.to_ascii_lowercase();
+    low.contains("unrecognized option")
+        || low.contains("error splitting the argument list")
+        || low.contains("option stimeout not found")
+        || low.contains("option timeout not found")
+        || low.contains("option rw_timeout not found")
+}
+
+pub fn next_ffmpeg_timeout_flag(current_flag: &str, stderr_txt: &str) -> Option<&'static str> {
+    if !is_ffmpeg_unsupported_timeout_option(stderr_txt) {
+        return None;
+    }
+    match current_flag {
+        "-stimeout" => Some("-timeout"),
+        "-timeout" => Some("-rw_timeout"),
+        _ => None,
+    }
+}
+
 async fn probe_camera(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -483,18 +503,21 @@ async fn probe_camera(
     let mut active_res = resolve_ffmpeg_details(&empty_excl);
 
     let probe_with_timeout_fallback = |bin: String, url: String| async move {
-        match run_ffmpeg_probe_capture(&bin, "-stimeout", &url).await {
-            Ok(out) => {
-                let err_txt = String::from_utf8_lossy(&out.stderr);
-                if !out.status.success()
-                    && err_txt.to_ascii_lowercase().contains("option stimeout not found")
-                {
-                    run_ffmpeg_probe_capture(&bin, "-rw_timeout", &url).await
-                } else {
-                    Ok(out)
+        let mut flag = "-stimeout";
+        loop {
+            match run_ffmpeg_probe_capture(&bin, flag, &url).await {
+                Ok(out) => {
+                    let err_txt = String::from_utf8_lossy(&out.stderr);
+                    if !out.status.success() {
+                        if let Some(next_flag) = next_ffmpeg_timeout_flag(flag, &err_txt) {
+                            flag = next_flag;
+                            continue;
+                        }
+                    }
+                    return Ok(out);
                 }
+                Err(e) => return Err(e),
             }
-            Err(e) => Err(e),
         }
     };
 
@@ -728,12 +751,11 @@ async fn preview_stream(
 
             let _ = child.wait().await;
             let stderr_tail = stderr_handle.await.unwrap_or_default();
-            if !got_any_frame
-                && timeout_flag == "-stimeout"
-                && stderr_tail.to_ascii_lowercase().contains("option stimeout not found")
-            {
-                timeout_flag = "-rw_timeout".to_string();
-                continue;
+            if !got_any_frame {
+                if let Some(next_flag) = next_ffmpeg_timeout_flag(&timeout_flag, &stderr_tail) {
+                    timeout_flag = next_flag.to_string();
+                    continue;
+                }
             }
             break;
         }
@@ -1913,5 +1935,21 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::OK);
+    }
+
+    #[test]
+    fn test_ffmpeg_timeout_option_cascade_handles_bookworm_stimeout_error() {
+        let bookworm_err = "Unrecognized option 'stimeout'.\nError splitting the argument list: Option not found\n";
+        assert!(is_ffmpeg_unsupported_timeout_option(bookworm_err));
+        assert_eq!(next_ffmpeg_timeout_flag("-stimeout", bookworm_err), Some("-timeout"));
+        assert_eq!(
+            next_ffmpeg_timeout_flag("-timeout", "Unrecognized option 'timeout'.\nError splitting the argument list: Option not found"),
+            Some("-rw_timeout")
+        );
+        assert_eq!(next_ffmpeg_timeout_flag("-rw_timeout", bookworm_err), None);
+        assert_eq!(
+            next_ffmpeg_timeout_flag("-stimeout", "Connection refused"),
+            None
+        );
     }
 }

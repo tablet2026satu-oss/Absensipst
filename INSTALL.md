@@ -1,47 +1,42 @@
-# Panduan Instalasi & Arsitektur — Absensi SMK Face AI
+# Panduan Instalasi & Arsitektur — Absensi SMK Face AI (Full-Rust Docker)
 
-## Apakah Aplikasi Ini Bisa Berjalan di Node.js Server?
+Aplikasi **Absensi SMK Face AI** dikemas sebagai **Full-Rust All-in-One Docker Image** (`absensi-smk-face-ai:latest`) yang bersih, cepat, dan siap produksi tanpa dependency server Node.js monolitik.
 
-**YA, BISA!** Aplikasi utama **Absensi SMK Face AI** ditulis di TypeScript/Node.js dan dapat berjalan **langsung di Node.js Server (`>= v22.18` atau `v24 LTS`)** tanpa wajib menggunakan Docker.
+## Arsitektur Komponen di Dalam Container
 
-Ringkasan komponen runtime saat dijalankan di server:
+Ketiga service internal berjalan otomatis di bawah `supervisord`:
 
-| Komponen | Teknologi | Berjalan di Node.js Server? | Keterangan |
+| Komponen | Teknologi | Port Internal | Fungsi |
 | --- | --- | --- | --- |
-| **Web, API, WebSocket & Database** | Node.js 22/24 + Express + `ws` + `node:sqlite` | **Ya (100% Native Node.js)** | Berjalan dengan `npm run build && npm start` (`node server.ts`). |
-| **WhatsApp Web Multi-Akun** | `@whiskeysockets/baileys` | **Ya (Built-in di Node.js)** | Tidak membutuhkan Python, Selenium, ataupun browser Chromium. |
-| **FFmpeg RTSP Preview/Probe** | `@ffmpeg-installer/ffmpeg` (static) atau `ffmpeg` sistem | **Ya** | Otomatis mendeteksi binary lokal/sistem. |
-| **Engine Face AI 512-D** (`face-service-rs`) | Native binary Rust (`ort` + MediaPipe + ArcFace) | **Terpisah (Companion Service di port `8001`)** | Dapat dikompilasi & dijalankan langsung sebagai binary Linux (`systemd`/PM2) **tanpa Docker**, atau dijalankan via container `docker-compose.face.yml`. |
-| **Piper TTS Offline** *(Opsional)* | Binary `piper` + model suara `id_ID` | **Opsional** | Jika tidak dipasang di server, kiosk tetap bersuara via Web Speech API browser. |
-
-> **Catatan Penting:** Jika server Anda hanya menjalankan Node.js saja (tanpa `face-service-rs`), seluruh portal admin, absensi manual, import Excel, WhatsApp Gateway, `/hadir`, dan `/ortu` tetap berjalan normal; hanya proses **pengenalan wajah otomatis dari kamera RTSP** yang membutuhkan `face-service-rs` aktif di `FACE_SERVICE_URL` (`http://127.0.0.1:8001`).
+| **Web, API, WebSocket & SQLite** (`absensi-backend-rs`) | Rust + Axum + SQLite WAL + React/Vite static bundle | `80` (di-map ke host via `HOST_PORT`, default `3080`) | Seluruh API, auth/RBAC, absensi, jadwal, portal `/hadir` & `/ortu`, Kiosk `/call`, RTSP FFmpeg probe/preview, backup `.sqlite.gz`. |
+| **Engine Face AI 512-D** (`rust-face-service` / `face-service-rs`) | Native Rust (`ort` ONNX Runtime + Retina H.264 + OpenH264) | `127.0.0.1:8001` | Deteksi & tracking wajah dari stream RTSP CCTV secara real-time. Model **MediaPipe BlazeFace + FaceLandmark 468 + ArcFace W600K R50 (512-D)** sudah **tertanam di dalam image**. |
+| **WhatsApp Web Multi-Akun** (`wa-sidecar`) | Node.js 24 minimal + `@whiskeysockets/baileys` | `127.0.0.1:8003` | Sidecar ringan khusus QR scan & pengiriman pesan WA multi-nomor Round-Robin (tanpa Chromium/Python). |
+| **Audio TTS & Jaringan** | Piper TTS Indonesia + FFmpeg + `ping` / `dig` / `curl` | — | Pengumuman suara kiosk offline Bahasa Indonesia, RTSP probe/preview, serta utilitas jaringan & koneksi internet penuh. |
 
 ---
 
-## Pilih Panduan Instalasi Sesuai Lingkungan Anda
+## Panduan Langkah demi Langkah
 
-Setiap lingkungan memiliki panduan langkah demi langkah terpisah di folder `docs/`:
+1. **[Manual Docker Build & Menjalankan Container (`docs/INSTALL_DOCKER.md`)](docs/INSTALL_DOCKER.md)** *(Utama)*
+   - Cara konfigurasi file `.env` yang siap jalan dari `.env.example`.
+   - Cara `docker build` sampai menghasilkan image siap pakai (termasuk menyimpan build log ke file & transfer `docker save`/`load`).
+   - Cara menjalankan container via `docker compose up -d` maupun `docker run`.
+   - Cara verifikasi Face AI (`rust-face-service`), `ping`, koneksi internet, dan kamera RTSP CCTV.
 
-1. **[Docker & Docker Compose (`docs/INSTALL_DOCKER.md`)](docs/INSTALL_DOCKER.md)**
-   - **Paling direkomendasikan** untuk instalasi cepat All-in-One (Node.js + Rust Face AI + FFmpeg + Piper TTS dalam 1 image ramping).
-   - Juga mencakup mode terpisah (`docker-compose.face.yml`) untuk pendamping server Node.js.
-2. **[Node.js Server Standalone — Tanpa Docker (`docs/INSTALL_NODEJS.md`)](docs/INSTALL_NODEJS.md)**
-   - Panduan lengkap menjalankan aplikasi langsung di VPS Ubuntu/Debian/AlmaLinux dengan **Node.js 22/24 + PM2 / systemd**, lengkap dengan cara compile binary native `face-service-rs` tanpa Docker.
-3. **[Panel VPS: aaPanel (`docs/INSTALL_AAPANEL.md`)](docs/INSTALL_AAPANEL.md)**
-   - Panduan khusus pengguna **aaPanel** (Node Project, user `www`, Domain Mapping Nginx, script otomatis `scripts/setup-school.sh`, dan auto-update).
-4. **[Panel VPS: CloudPanel, CyberPanel, cPanel & Plesk (`docs/INSTALL_CLOUDPANEL_CYBERPANEL_CPANEL.md`)](docs/INSTALL_CLOUDPANEL_CYBERPANEL_CPANEL.md)**
-   - Panduan pengaturan Node.js app, Reverse Proxy + WebSocket, dan companion `face-service-rs` di masing-masing panel.
-5. **[Panel Docker VPS: Portainer, Coolify & Dokploy (`docs/INSTALL_PORTAINER_COOLIFY_DOKPLOY.md`)](docs/INSTALL_PORTAINER_COOLIFY_DOKPLOY.md)**
-   - Panduan deploy stack berbasis Git/Dockerfile di panel Docker modern beserta persistent volumes dan healthcheck.
+2. **[Manual Panel Docker: Portainer, Coolify & Dokploy (`docs/INSTALL_PORTAINER_COOLIFY_DOKPLOY.md`)](docs/INSTALL_PORTAINER_COOLIFY_DOKPLOY.md)**
+   - Panduan deploy stack berbasis `Dockerfile` / `docker-compose.yml` di panel Docker modern.
+
+3. **[Buku Panduan Penggunaan Aplikasi (`MANUAL.md`)](MANUAL.md)**
+   - Panduan operasional lengkap untuk Admin, Guru BK, Guru Piket, Setup Kamera RTSP, WhatsApp Gateway, dan Portal Orang Tua.
 
 ---
 
 ## Rekomendasi Spesifikasi Server
 
-| Kebutuhan | Minimal (1–2 Kamera / Tanpa AI) | Rekomendasi Produksi (2–6 Kamera RTSP 1080p) |
+| Kebutuhan | Minimal (1–2 Kamera) | Rekomendasi Produksi (2–6 Kamera RTSP 1080p) |
 | --- | --- | --- |
-| **OS** | Ubuntu 22.04 / 24.04 atau Debian 12 | Ubuntu 24.04 LTS / Debian 12 (x86_64) |
+| **OS Host** | Ubuntu 22.04 / 24.04 atau Debian 12 | Ubuntu 24.04 LTS / Debian 12 (`x86_64` atau `arm64`) |
+| **Docker** | Docker Engine `>= 24.x` + Compose v2 | Docker Engine `>= 26.x` + BuildKit |
 | **CPU** | 2 vCPU | 4–8 vCPU (x86_64 AVX2 untuk ArcFace 512-D cepat) |
-| **RAM** | 2 GB | 4–8 GB |
+| **RAM** | 2 GB (plus 2 GB swap saat build Rust) | 4–8 GB |
 | **Disk** | 20 GB SSD | 40 GB+ SSD (kuota snapshot dibatasi otomatis maks 10 GB) |
-| **Node.js** | `>= v22.18.0` (atau `v24 LTS`) | `v24 LTS` |

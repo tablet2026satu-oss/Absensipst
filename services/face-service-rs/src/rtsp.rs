@@ -151,7 +151,7 @@ pub async fn run_retina_h264_session(
     );
 
     let mut session = tokio::select! {
-        _ = stop_rx.wait_for(|v| *v) => return RetinaOutcome::Stopped,
+        _ = async { drop(stop_rx.wait_for(|v| *v).await); } => return RetinaOutcome::Stopped,
         res = tokio::time::timeout(Duration::from_secs(10), describe_fut) => match res {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => return RetinaOutcome::Reconnect(format!("Retina DESCRIBE gagal: {e}")),
@@ -181,7 +181,7 @@ pub async fn run_retina_h264_session(
         .frame_format(FrameFormat::SIMPLE);
 
     tokio::select! {
-        _ = stop_rx.wait_for(|v| *v) => return RetinaOutcome::Stopped,
+        _ = async { drop(stop_rx.wait_for(|v| *v).await); } => return RetinaOutcome::Stopped,
         res = tokio::time::timeout(Duration::from_secs(10), session.setup(video_idx, setup_opts)) => match res {
             Ok(Ok(())) => {}
             Ok(Err(e)) => return RetinaOutcome::Reconnect(format!("Retina SETUP gagal: {e}")),
@@ -190,7 +190,7 @@ pub async fn run_retina_h264_session(
     }
 
     let playing = tokio::select! {
-        _ = stop_rx.wait_for(|v| *v) => return RetinaOutcome::Stopped,
+        _ = async { drop(stop_rx.wait_for(|v| *v).await); } => return RetinaOutcome::Stopped,
         res = tokio::time::timeout(Duration::from_secs(10), session.play(PlayOptions::default())) => match res {
             Ok(Ok(p)) => p,
             Ok(Err(e)) => return RetinaOutcome::Reconnect(format!("Retina PLAY gagal: {e}")),
@@ -223,7 +223,7 @@ pub async fn run_retina_h264_session(
 
     loop {
         tokio::select! {
-            _ = stop_rx.wait_for(|v| *v) => return RetinaOutcome::Stopped,
+            _ = async { drop(stop_rx.wait_for(|v| *v).await); } => return RetinaOutcome::Stopped,
             item_res = tokio::time::timeout(Duration::from_secs(20), demuxed.next()) => {
                 let item = match item_res {
                     Ok(Some(Ok(it))) => it,

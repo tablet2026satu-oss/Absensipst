@@ -1,22 +1,42 @@
 # ==============================================================================
-# Stage 1: Build Rust Face Service (MediaPipe BlazeFace + FaceLandmark + ArcFace 512-D)
+# Stage 1: Build Rust Axum Backend (absensi-backend-rs)
 # ==============================================================================
-FROM rust:1.96-slim-bookworm AS rust-builder
-WORKDIR /build
+FROM rust:1.96-slim-bookworm AS backend-builder
+WORKDIR /build-backend
+COPY services/backend-rs/Cargo.toml ./Cargo.toml
+RUN mkdir -p src/routes \
+    && echo 'pub fn stub() {}' > src/lib.rs \
+    && echo 'fn main() {}' > src/main.rs \
+    && cargo build --release \
+    && rm -rf src
+COPY services/backend-rs/src ./src
+RUN touch src/lib.rs src/main.rs \
+    && cargo test --release \
+    && cargo build --release \
+    && (strip /build-backend/target/release/absensi-backend-rs || true)
+
+# ==============================================================================
+# Stage 2: Build Rust Face AI Service (MediaPipe BlazeFace + FaceMesh + ArcFace 512-D)
+# ==============================================================================
+FROM rust:1.96-slim-bookworm AS face-builder
+WORKDIR /build-face
 RUN apt-get update && apt-get install -y --no-install-recommends \
       pkg-config libssl-dev g++ nasm ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 COPY services/face-service-rs/Cargo.toml ./Cargo.toml
 COPY services/face-service-rs/src ./src
-RUN cargo test --release \
+RUN cargo generate-lockfile \
+    && cargo update -p pretty-hex --precise 0.4.2 \
+    && (cargo update -p ort-sys --precise 2.0.0-rc.10 || true) \
+    && cargo test --release \
     && cargo build --release \
     && mkdir -p /out \
-    && cp /build/target/release/face-service-rs /out/face-service-rs \
-    && (cp -a /build/target/release/libonnxruntime.so* /out/ 2>/dev/null || true) \
+    && cp /build-face/target/release/face-service-rs /out/face-service-rs \
+    && (cp -a /build-face/target/release/libonnxruntime.so* /out/ 2>/dev/null || true) \
     && (strip /out/face-service-rs || true)
 
 # ==============================================================================
-# Stage 2: Build Frontend React + Vite Bundle
+# Stage 3: Build Frontend React + Vite Bundle (dist/)
 # ==============================================================================
 FROM node:24-slim AS web-builder
 WORKDIR /app
@@ -28,48 +48,69 @@ COPY public ./public
 RUN npm run build
 
 # ==============================================================================
-# Stage 3: Slim All-in-One Production Image
-# (Node 24 + Built-in Baileys WA Web + Static FFmpeg + Rust ArcFace + Piper TTS)
+# Stage 4: Clean Full-Rust Production Image (+ Baileys WA Sidecar & Baked ONNX Models)
 # ==============================================================================
 FROM node:24-bookworm-slim
 
 ENV DEBIAN_FRONTEND=noninteractive \
     TZ=Asia/Jakarta \
-    NODE_ENV=production \
-    PORT=80 \
+    HOST=0.0.0.0 \
+    RUST_BACKEND_PORT=80 \
+    RUST_LOG=absensi_backend_rs=info \
     DATA_DIR=/app/data \
     WA_STORAGE_DIR=/app/storage \
+    STATIC_DIST_DIR=/app/dist \
     INTERNAL_TOKEN_FILE=/app/storage/secrets/internal_token \
     FACE_SERVICE_URL=http://127.0.0.1:8001 \
-    WA_GATEWAY_AUTO_SPAWN=0 \
-    WA_NODE_FALLBACK=1 \
+    FACE_PORT=8001 \
+    WEB_BACKEND_URL=http://127.0.0.1:80 \
+    WA_GATEWAY_URL=http://127.0.0.1:8003 \
+    WA_SIDECAR_HOST=127.0.0.1 \
+    WA_SIDECAR_PORT=8003 \
     MEDIAPIPE_MODEL_DIR=/app/models/mediapipe_arcface \
-    BLAZEFACE_FULL_RANGE=1 \
+    MEDIAPIPE_DETECTOR_ONNX=/app/models/mediapipe_arcface/blazeface_short_range.onnx \
+    MEDIAPIPE_LANDMARK_ONNX=/app/models/mediapipe_arcface/face_landmark_192.onnx \
+    ARCFACE_ONNX=/app/models/mediapipe_arcface/w600k_r50.onnx \
+    BLAZEFACE_FULL_RANGE=0 \
     PIPER_BIN=/usr/local/piper/piper \
     PIPER_MODEL=/app/models/piper/id_ID-news_tts-medium.onnx \
     LD_LIBRARY_PATH=/app/bin
 
 WORKDIR /app
 
-# 1. Runtime packages only (no Chromium, no Python, no X11/Mesa bloat)
+# Runtime libraries, FFmpeg, Supervisor, dan tools jaringan/internet (ping, dig/nslookup, curl, ca-certificates)
 RUN apt-get update && apt-get install -y --no-install-recommends \
       libgomp1 libstdc++6 supervisor curl openssl ca-certificates tzdata \
+      ffmpeg iputils-ping dnsutils unzip \
     && rm -rf /var/lib/apt/lists/*
 
-# 2. Prepare persistent data, model & storage directories
 RUN mkdir -p /app/models/mediapipe_arcface /app/models/piper /app/bin \
     /app/data/snapshots /app/data/tts_cache /app/data/backups \
     /app/storage/secrets /app/storage/wa_auth /app/storage/debug /var/log/supervisor
 
-# 3. Install Node.js production dependencies & expose bundled static FFmpeg globally
-COPY package.json .npmrc* ./
-RUN npm install --omit=dev --legacy-peer-deps --no-audit --no-fund \
-    && npm cache clean --force \
-    && FFMPEG_BIN="$(node -e 'console.log(require("@ffmpeg-installer/ffmpeg").path)')" \
-    && chmod +x "$FFMPEG_BIN" \
-    && ln -sf "$FFMPEG_BIN" /usr/local/bin/ffmpeg
+# Standalone Baileys WA Web Sidecar dependencies
+COPY services/wa-sidecar /app/wa-sidecar
+RUN cd /app/wa-sidecar \
+    && npm install --omit=dev --no-audit --no-fund \
+    && npm cache clean --force
 
-# 4. Pre-download Piper TTS binary (x86_64/arm64) & Indonesian voice model (offline TTS)
+# Pre-download Face AI ONNX models (MediaPipe BlazeFace Short-Range + 468 FaceMesh + ArcFace W600K R50 512-D)
+RUN curl -fsSL --retry 5 --retry-delay 3 --connect-timeout 30 \
+      -o /app/models/mediapipe_arcface/blazeface_short_range.onnx \
+      https://github.com/yakhyo/mediapipe-face-mesh-onnx/releases/download/weights/face_detection_short_range.onnx \
+    && curl -fsSL --retry 5 --retry-delay 3 --connect-timeout 30 \
+      -o /app/models/mediapipe_arcface/face_landmark_192.onnx \
+      https://github.com/yakhyo/mediapipe-face-mesh-onnx/releases/download/weights/face_mesh_Nx3x192x192.onnx \
+    && curl -fsSL --retry 5 --retry-delay 3 --connect-timeout 30 \
+      -o /tmp/buffalo_l.zip \
+      https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip \
+    && unzip -j /tmp/buffalo_l.zip "*w600k_r50.onnx" -d /app/models/mediapipe_arcface \
+    && rm -f /tmp/buffalo_l.zip \
+    && test -s /app/models/mediapipe_arcface/blazeface_short_range.onnx \
+    && test -s /app/models/mediapipe_arcface/face_landmark_192.onnx \
+    && test -s /app/models/mediapipe_arcface/w600k_r50.onnx
+
+# Pre-download Piper TTS binary (x86_64/arm64) & Indonesian voice model (offline TTS)
 RUN ARCH="$(uname -m)"; \
     case "$ARCH" in \
       x86_64|amd64) PIPER_ARCH="x86_64" ;; \
@@ -87,15 +128,12 @@ RUN ARCH="$(uname -m)"; \
         https://huggingface.co/rhasspy/piper-voices/resolve/main/id/id_ID/news_tts/medium/id_ID-news_tts-medium.onnx.json; \
     fi
 
-# 5. Copy only runtime artifacts (stripped Rust binary, Vite dist/, server TS modules)
-COPY --from=rust-builder /out/ /app/bin/
-RUN chmod +x /app/bin/face-service-rs
+# Copy Rust binaries, Vite static bundle & supervisor configuration
+COPY --from=backend-builder /build-backend/target/release/absensi-backend-rs /usr/local/bin/absensi-backend-rs
+COPY --from=face-builder /out/ /app/bin/
+RUN chmod +x /usr/local/bin/absensi-backend-rs /app/bin/face-service-rs
 COPY --from=web-builder /app/dist /app/dist
-COPY server.ts favicon.ico ./
-COPY src/types.ts ./src/types.ts
-COPY src/lib ./src/lib
-COPY src/server ./src/server
-RUN rm -f /app/src/lib/*.test.ts
+COPY favicon.ico ./favicon.ico
 COPY docker/supervisord.conf /etc/supervisor/conf.d/supervisord.conf
 COPY docker/entrypoint.sh /app/docker/entrypoint.sh
 RUN chmod +x /app/docker/entrypoint.sh
@@ -103,7 +141,7 @@ RUN chmod +x /app/docker/entrypoint.sh
 VOLUME ["/app/data", "/app/storage"]
 EXPOSE 80
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=5s --start-period=45s --retries=3 \
   CMD curl -sf http://127.0.0.1:80/api/health || exit 1
 
 ENTRYPOINT ["/app/docker/entrypoint.sh"]

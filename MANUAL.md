@@ -6,10 +6,10 @@ Panduan operasional lengkap sistem **Absensi SMK Face AI** untuk Administrator I
 
 ## 1. Arsitektur Ringkas & Teknologi
 
-- **Web Server & Backend**: Node.js (`>= v22.18` / `v24 LTS`), Express, WebSocket (`ws`), dan SQLite bawaan (`node:sqlite`) — **tanpa WASM** di browser maupun server.
-- **Engine AI Wajah (Native Rust)**: MediaPipe BlazeFace (Full-Range) + FaceLandmark + ArcFace 512-D (`face-service-rs`) dengan FFmpeg RTSP decoder.
-- **WhatsApp Gateway Built-in**: Terintegrasi langsung di Node.js (`@whiskeysockets/baileys`) tanpa browser Chromium/Python, plus dukungan API resmi (Meta Cloud API, Fonnte, WABLAS).
-- **Audio Kiosk Gerbang**: Piper TTS Bahasa Indonesia offline (jika terpasang) dengan fallback Web Speech API browser.
+- **Web Server & Backend (Native Rust)**: `absensi-backend-rs` (Rust + Axum + SQLite WAL + React/Vite bundle) — cepat, hemat RAM, mendukung WebSocket real-time dan FFmpeg RTSP probe/live preview.
+- **Engine AI Wajah (Native Rust)**: `face-service-rs` (MediaPipe BlazeFace + FaceLandmark 468 + ArcFace W600K R50 512-D lewat ONNX Runtime + Retina H.264 decoder) aktif otomatis di dalam container Docker.
+- **WhatsApp Gateway Built-in**: Service sidecar ringan `wa-sidecar` (`@whiskeysockets/baileys`) tanpa browser Chromium/Python, plus dukungan API resmi (Meta Cloud API, Fonnte, WABLAS).
+- **Audio Kiosk Gerbang**: Piper TTS Bahasa Indonesia offline tertanam di image dengan fallback Web Speech API browser.
 
 ---
 
@@ -100,7 +100,7 @@ Ada 2 cara mengisi profil wajah siswa:
 Masuk ke menu **WhatsApp Gateway**:
 
 1. Pilih provider:
-   - **WhatsApp Web Built-in (Baileys + Round-Robin Multi-Nomor)** — gratis, langsung jalan di Node.js tanpa browser tambahan.
+   - **WhatsApp Web Built-in (Baileys + Round-Robin Multi-Nomor)** — gratis, langsung jalan di service `wa-sidecar` tanpa browser tambahan.
    - **Meta WhatsApp Cloud API**, **Fonnte**, atau **WABLAS** — cukup isi API Key.
 2. Untuk **WA Web Built-in**:
    - Tambahkan satu atau beberapa nomor pengirim sekolah.

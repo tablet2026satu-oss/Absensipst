@@ -239,10 +239,12 @@ export const ProductionSetupView: React.FC<ProductionSetupViewProps> = ({
 
       {workerStatus && workerStatus.engine === 'IDLE' && (
         <div role="alert" className="bg-amber-50 border border-amber-200 rounded-lg p-4 text-xs text-amber-950">
-          <div className="font-semibold">Engine AI Wajah Rust (MediaPipe + ArcFace 512-D) Belum Aktif</div>
+          <div className="font-semibold">Engine AI Wajah Rust (MediaPipe + ArcFace 512-D) Belum Siap</div>
           <p className="mt-1">
-            Jalankan <span className="font-mono font-semibold">npm run setup:school</span> (atau{' '}
-            <span className="font-mono font-semibold">docker compose -f docker-compose.face.yml up -d --build</span>) agar worker RTSP &amp; enrollment 512-D aktif.
+            Service internal <span className="font-mono font-semibold">rust-face-service</span> (port{' '}
+            <span className="font-mono font-semibold">8001</span>) sedang offline atau masih memuat model ONNX.
+            Tunggu beberapa detik lalu refresh, atau periksa log container dengan{' '}
+            <span className="font-mono font-semibold">docker compose logs -f absensi-smk</span>.
           </p>
         </div>
       )}

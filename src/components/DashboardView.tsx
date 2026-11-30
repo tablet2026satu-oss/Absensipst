@@ -186,12 +186,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
             <div>
               <div className="font-semibold">
-                Engine AI Wajah Rust (MediaPipe + ArcFace 512-D) belum aktif
+                Engine AI Wajah Rust (MediaPipe + ArcFace 512-D) sedang memuat atau offline
               </div>
               <p className="text-amber-900 mt-0.5">
-                Deteksi RTSP, pendaftaran foto, dan pencocokan wajah membutuhkan container{' '}
-                <span className="font-mono font-semibold">docker-compose.face.yml</span>. Jalankan{' '}
-                <span className="font-mono font-semibold">npm run setup:school</span> di server agar container aktif otomatis.
+                Deteksi RTSP, pendaftaran foto, dan pencocokan wajah dijalankan otomatis oleh service{' '}
+                <span className="font-mono font-semibold">rust-face-service</span> di dalam container. Jika belum aktif setelah beberapa detik, cek{' '}
+                <span className="font-mono font-semibold">docker compose logs -f absensi-smk</span>.
               </p>
             </div>
           </div>
@@ -207,14 +207,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
             <div>
               <div className="font-semibold">
-                Container Docker Face AI belum terhubung ke server Node ({workerStatus.face_backend_url ?? 'WEB_BACKEND_URL'})
+                Service Face AI (face-service-rs) belum terhubung ke backend Rust ({workerStatus.face_backend_url ?? 'WEB_BACKEND_URL'})
               </div>
               <p className="text-red-900 mt-0.5 font-mono break-all">
                 {workerStatus.face_backend_error}
               </p>
               <p className="text-red-800 mt-1">
-                Pastikan Project Port di aaPanel sama dengan <span className="font-mono font-semibold">PORT</span> di file{' '}
-                <span className="font-mono font-semibold">.env</span> lalu perbarui container Face AI (<span className="font-mono">npm run update</span>).
+                Pastikan <span className="font-mono font-semibold">RUST_BACKEND_PORT</span> dan{' '}
+                <span className="font-mono font-semibold">WEB_BACKEND_URL</span> sinkron di{' '}
+                <span className="font-mono font-semibold">.env</span> / <span className="font-mono font-semibold">supervisord.conf</span> lalu restart container (<span className="font-mono">docker compose restart</span>).
               </p>
             </div>
           </div>

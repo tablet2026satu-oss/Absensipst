@@ -806,6 +806,44 @@ fn save_face_crop(rgb: &RgbImage, bbox: [f32; 4], out_path: &Path, jpeg_quality:
     }
 }
 
+fn resolve_blazeface_detector_config(
+    model_dir: &str,
+    requested_full_range: bool,
+    explicit_det_path: Option<String>,
+) -> (String, bool, Option<String>) {
+    let preferred_name = if requested_full_range {
+        "blazeface_full_range.onnx"
+    } else {
+        "blazeface_short_range.onnx"
+    };
+    let primary_path = explicit_det_path
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("{model_dir}/{preferred_name}"));
+
+    if std::path::Path::new(&primary_path).is_file() {
+        return (primary_path, requested_full_range, None);
+    }
+
+    let short_path = format!("{model_dir}/blazeface_short_range.onnx");
+    if std::path::Path::new(&short_path).is_file() {
+        let warn = format!(
+            "Model '{primary_path}' tidak ditemukan; fallback otomatis ke '{short_path}' (short-range 128x128)."
+        );
+        return (short_path, false, Some(warn));
+    }
+
+    let full_path = format!("{model_dir}/blazeface_full_range.onnx");
+    if std::path::Path::new(&full_path).is_file() {
+        let warn = format!(
+            "Model '{primary_path}' tidak ditemukan; fallback otomatis ke '{full_path}' (full-range 192x192)."
+        );
+        return (full_path, true, Some(warn));
+    }
+
+    (primary_path, requested_full_range, None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -816,6 +854,23 @@ mod tests {
         // bbox side = 320 -> pad_x = 240, pad_top = 224, pad_bottom = 304 -> width = 800, height = 848
         assert_eq!(bounds, (560, 76, 800, 848));
     }
+
+    #[test]
+    fn test_resolve_blazeface_falls_back_from_missing_full_range_to_short_range() {
+        let dir = std::env::temp_dir().join(format!("blazeface_cfg_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let short_file = dir.join("blazeface_short_range.onnx");
+        std::fs::write(&short_file, b"onnx").unwrap();
+
+        let (path, full_range, warn) =
+            resolve_blazeface_detector_config(&dir.to_string_lossy(), true, None);
+        assert_eq!(path, short_file.to_string_lossy());
+        assert!(!full_range);
+        assert!(warn.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[tokio::main]
@@ -824,18 +879,33 @@ async fn main() -> anyhow::Result<()> {
 
     let model_dir = std::env::var("MEDIAPIPE_MODEL_DIR")
         .unwrap_or_else(|_| "/app/models/mediapipe_arcface".to_string());
-    let det_path = std::env::var("MEDIAPIPE_DETECTOR_ONNX")
-        .unwrap_or_else(|_| format!("{model_dir}/blazeface_full_range.onnx"));
+    let requested_full_range =
+        std::env::var("BLAZEFACE_FULL_RANGE").unwrap_or_else(|_| "0".into()) == "1";
+    let explicit_det = std::env::var("MEDIAPIPE_DETECTOR_ONNX").ok();
+    let (det_path, full_range, fallback_warn) =
+        resolve_blazeface_detector_config(&model_dir, requested_full_range, explicit_det);
+    if let Some(msg) = fallback_warn {
+        tracing::warn!("{msg}");
+    }
     let lmk_path = std::env::var("MEDIAPIPE_LANDMARK_ONNX")
-        .unwrap_or_else(|_| format!("{model_dir}/face_landmark_192.onnx"));
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| format!("{model_dir}/face_landmark_192.onnx"));
     let arc_path = std::env::var("ARCFACE_ONNX")
-        .unwrap_or_else(|_| format!("{model_dir}/w600k_r50.onnx"));
-    let full_range = std::env::var("BLAZEFACE_FULL_RANGE").unwrap_or_else(|_| "1".into()) == "1";
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| format!("{model_dir}/w600k_r50.onnx"));
 
     let data_dir = PathBuf::from(std::env::var("DATA_DIR").unwrap_or_else(|_| "/app/data".into()));
     let internal_token = load_internal_token(&data_dir);
-    let backend_url = std::env::var("WEB_BACKEND_URL")
-        .unwrap_or_else(|_| format!("http://127.0.0.1:{}", std::env::var("PORT").unwrap_or_else(|_| "3000".into())));
+    let backend_url = std::env::var("WEB_BACKEND_URL").unwrap_or_else(|_| {
+        format!(
+            "http://127.0.0.1:{}",
+            std::env::var("RUST_BACKEND_PORT")
+                .or_else(|_| std::env::var("PORT"))
+                .unwrap_or_else(|_| "80".into())
+        )
+    });
     let face_port = std::env::var("FACE_PORT").unwrap_or_else(|_| "8001".into());
 
     let pipeline = FacePipeline::load(&det_path, &lmk_path, &arc_path, 4, full_range)?;

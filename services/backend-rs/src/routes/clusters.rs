@@ -453,7 +453,7 @@ async fn migrate_embeddings(State(state): State<AppState>, headers: HeaderMap) -
     if !online {
         return json_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            "Engine AI Wajah Rust (MediaPipe + ArcFace 512-D) sedang offline. Jalankan \"npm run setup:school\" atau aktifkan docker-compose.face.yml sebelum menyinkronkan ke 512-D.",
+            "Engine AI Wajah Rust (MediaPipe + ArcFace 512-D) sedang offline atau masih memuat model ONNX. Pastikan service rust-face-service aktif sebelum menyinkronkan ke 512-D.",
         );
     }
 
