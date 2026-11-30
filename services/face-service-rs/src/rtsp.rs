@@ -532,7 +532,7 @@ pub async fn run_ffmpeg_rtsp_session(
 
         loop {
             tokio::select! {
-                _ = stop_rx.wait_for(|v| *v) => {
+                _ = async { drop(stop_rx.wait_for(|v| *v).await); } => {
                     let _ = child.kill().await;
                     return RetinaOutcome::Stopped;
                 }
