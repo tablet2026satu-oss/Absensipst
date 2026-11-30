@@ -166,7 +166,7 @@ async fn get_kiosk(State(state): State<AppState>, AxumPath(raw_id): AxumPath<Str
     }
 }
 
-fn resolve_piper_paths() -> Option<(PathBuf, PathBuf)> {
+pub(crate) fn resolve_piper_paths() -> Option<(PathBuf, PathBuf)> {
     let bin = PathBuf::from(
         std::env::var("PIPER_BIN")
             .ok()
@@ -193,6 +193,10 @@ fn resolve_piper_paths() -> Option<(PathBuf, PathBuf)> {
         }
     }
     Some((bin, model))
+}
+
+pub(crate) fn is_piper_available() -> bool {
+    resolve_piper_paths().is_some()
 }
 
 fn wav_response(bytes: Vec<u8>) -> Response {

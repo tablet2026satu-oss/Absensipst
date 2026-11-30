@@ -8,9 +8,11 @@ use absensi_backend_rs::{
         build_router,
         clusters::run_nightly_reembed_and_merge,
         face::{call_face_service_get, call_face_service_post, FaceServiceResult},
+        wa::process_wa_queue_once,
         AppState,
     },
 };
+use rand::Rng;
 use serde_json::{json, Value};
 
 async fn sync_face_service_runtime(state: &AppState) {
@@ -201,6 +203,15 @@ async fn main() {
         }
     });
 
+    let wa_state = state.clone();
+    tokio::spawn(async move {
+        loop {
+            let jitter_ms: u64 = 60_000 + rand::thread_rng().gen_range(0..60_000);
+            tokio::time::sleep(Duration::from_millis(jitter_ms)).await;
+            let _ = process_wa_queue_once(&wa_state).await;
+        }
+    });
+
     let app = build_router(state);
 
     let listener = tokio::net::TcpListener::bind(&addr)
@@ -208,7 +219,7 @@ async fn main() {
         .unwrap_or_else(|e| panic!("Gagal bind ke {addr}: {e}"));
 
     tracing::info!(
-        "Absensi Backend Rust (Modul 7: Pengaturan, Mode Produksi, Cleanup Storage, Backup & Restore SQLite) berjalan di http://{addr}"
+        "Absensi Backend Rust (Modul 8 FINAL: WhatsApp Gateway Round-Robin, Baileys Sidecar & Static/SPA Complete) berjalan di http://{addr}"
     );
 
     axum::serve(

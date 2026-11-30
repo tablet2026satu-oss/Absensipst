@@ -17,6 +17,8 @@ pub struct AppConfig {
     pub sqlite_file: PathBuf,
     pub internal_token: String,
     pub face_service_url: String,
+    pub wa_gateway_url: String,
+    pub dist_dir: PathBuf,
 }
 
 impl AppConfig {
@@ -41,6 +43,16 @@ impl AppConfig {
             .ok()
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| "http://127.0.0.1:8001".to_string());
+        let wa_gateway_url = std::env::var("WA_GATEWAY_URL")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "http://127.0.0.1:8003".to_string());
+        let dist_dir = PathBuf::from(
+            std::env::var("STATIC_DIST_DIR")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| "./dist".to_string()),
+        );
         let internal_token = load_or_create_internal_token(&data_dir);
 
         Self {
@@ -50,6 +62,8 @@ impl AppConfig {
             sqlite_file,
             internal_token,
             face_service_url,
+            wa_gateway_url,
+            dist_dir,
         }
     }
 
@@ -61,6 +75,8 @@ impl AppConfig {
             sqlite_file: data_dir.join("absensi.sqlite"),
             internal_token: "test_internal_token_secret_123456".to_string(),
             face_service_url: "http://127.0.0.1:8001".to_string(),
+            wa_gateway_url: "http://127.0.0.1:8003".to_string(),
+            dist_dir: data_dir.join("dist"),
         }
     }
 }

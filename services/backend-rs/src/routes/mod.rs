@@ -5,6 +5,7 @@ pub mod face;
 pub mod master;
 pub mod portal;
 pub mod system;
+pub mod wa;
 
 use std::{
     sync::{atomic::AtomicBool, Arc, Mutex},
@@ -16,6 +17,7 @@ use axum::{
     http::{header, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
+    routing::get,
     Json, Router,
 };
 use serde_json::Value;
@@ -42,6 +44,7 @@ pub struct AppState {
     pub nightly_reembed_running: Arc<AtomicBool>,
     pub ws_tx: broadcast::Sender<Value>,
     pub panggil_cooldown: WsCooldownTracker,
+    pub wa_round_robin_cursor: Arc<Mutex<Option<i64>>>,
 }
 
 impl AppState {
@@ -58,6 +61,7 @@ impl AppState {
             nightly_reembed_running: Arc::new(AtomicBool::new(false)),
             ws_tx,
             panggil_cooldown: WsCooldownTracker::new(),
+            wa_round_robin_cursor: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -68,6 +72,7 @@ impl AppState {
 
 pub fn build_router(state: AppState) -> Router {
     Router::new()
+        .route("/favicon.ico", get(wa::serve_favicon))
         .merge(auth::router())
         .merge(master::router())
         .merge(attendance::router())
@@ -75,6 +80,8 @@ pub fn build_router(state: AppState) -> Router {
         .merge(clusters::router())
         .merge(portal::router())
         .merge(system::router())
+        .merge(wa::router())
+        .fallback(wa::spa_static_fallback)
         .layer(middleware::from_fn_with_state(
             state.clone(),
             security_headers_and_csrf,

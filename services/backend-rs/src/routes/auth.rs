@@ -14,7 +14,12 @@ use crate::{
     config::{now_wib_date_str, now_wib_datetime_str, APP_VERSION},
     db::UserPublic,
     face_ai::{diagnose_ffmpeg_error, resolve_ffmpeg_details},
-    routes::{face::call_face_service_get, AppState},
+    routes::{
+        face::call_face_service_get,
+        portal::is_piper_available,
+        wa::get_wa_gateway_health,
+        AppState,
+    },
     security::{
         build_session_cookie_header, hash_password, is_valid_email, validate_setup_password,
         verify_password, SESSION_COOKIE,
@@ -166,7 +171,10 @@ async fn health(State(state): State<AppState>) -> Response {
         Some(diagnose_ffmpeg_error(&hint, &ffmpeg_res))
     };
 
-    let face_health = call_face_service_get(&state, "/health", 1).await;
+    let (face_health, wa_gateway) = tokio::join!(
+        call_face_service_get(&state, "/health", 1),
+        get_wa_gateway_health(&state),
+    );
     let runtime_snap = state.face_runtime.snapshot();
     let node_worker = state
         .db
@@ -192,13 +200,14 @@ async fn health(State(state): State<AppState>) -> Response {
     Json(json!({
         "ok": true,
         "engine": "RUST_AXUM_MODULAR",
-        "module": "module_7_settings_storage_backup",
+        "module": "module_8_wa_static_complete",
         "version": APP_VERSION,
         "sqlite": true,
         "needs_setup": needs_setup,
         "timezone": "Asia/Jakarta",
         "server_time_wib": now_str,
         "uptime_sec": state.start_instant.elapsed().as_secs(),
+        "piper_offline": is_piper_available(),
         "ffmpeg_ready": ffmpeg_res.found_executable,
         "ffmpeg_error": ffmpeg_error,
         "face_service": face_service,
@@ -210,7 +219,8 @@ async fn health(State(state): State<AppState>) -> Response {
             "daily_attendance_today": daily_today,
             "anonymous_clusters_pending": pending_clusters,
             "anonymous_clusters_ready": ready_clusters,
-        }
+        },
+        "wa_gateway": wa_gateway,
     }))
     .into_response()
 }
