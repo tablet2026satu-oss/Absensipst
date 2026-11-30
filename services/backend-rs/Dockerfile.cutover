@@ -24,7 +24,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 COPY services/face-service-rs/Cargo.toml ./Cargo.toml
 COPY services/face-service-rs/src ./src
-RUN cargo test --release \
+RUN cargo generate-lockfile \
+    && cargo update -p pretty-hex --precise 0.4.2 \
+    && cargo test --release \
     && cargo build --release \
     && mkdir -p /out \
     && cp /build-face/target/release/face-service-rs /out/face-service-rs \
