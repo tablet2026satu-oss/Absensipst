@@ -988,6 +988,14 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK);
         let c1_id = c1_r1["cluster_id"].as_i64().unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE anonymous_clusters SET last_hit_at = last_hit_at - 10 WHERE id = ?1",
+                rusqlite::params![c1_id],
+            )
+            .unwrap();
+        }
 
         let (st, c1_r2) = read_json(
             app.clone()
@@ -1315,6 +1323,14 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK);
         let c4_id = c4_h1["cluster_id"].as_i64().unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE anonymous_clusters SET last_hit_at = last_hit_at - 10 WHERE id = ?1",
+                rusqlite::params![c4_id],
+            )
+            .unwrap();
+        }
         let _ = app
             .clone()
             .oneshot(
