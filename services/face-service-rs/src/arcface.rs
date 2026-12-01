@@ -1,7 +1,17 @@
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+};
+
 use anyhow::{Context, Result};
 use image::RgbImage;
 use ndarray::Array4;
 use ort::{session::Session, value::Tensor};
+use parking_lot::RwLock;
+use usearch::{Index, IndexOptions, MetricKind, ScalarKind};
 
 pub struct ArcFaceEmbedder {
     session: Session,
@@ -160,6 +170,85 @@ pub fn match_1_to_n(
     }
 }
 
+pub struct GalleryIndex {
+    index: Arc<RwLock<Index>>,
+    key_to_student: Arc<RwLock<HashMap<u64, i64>>>,
+    next_key: AtomicU64,
+}
+
+impl GalleryIndex {
+    pub fn new() -> Result<Self> {
+        let mut opts = IndexOptions::default();
+        opts.dimensions = 512;
+        opts.metric = MetricKind::Cos;
+        opts.quantization = ScalarKind::F32;
+        opts.connectivity = 32;
+        opts.expansion_add = 200;
+        opts.expansion_search = 128;
+
+        let index = Index::new(&opts).map_err(|e| anyhow::anyhow!("USearch init error: {e}"))?;
+        index
+            .reserve(20_000)
+            .map_err(|e| anyhow::anyhow!("USearch reserve error: {e}"))?;
+
+        Ok(Self {
+            index: Arc::new(RwLock::new(index)),
+            key_to_student: Arc::new(RwLock::new(HashMap::new())),
+            next_key: AtomicU64::new(1),
+        })
+    }
+
+    pub fn rebuild(&self, gallery: Vec<GalleryEntry>) -> Result<()> {
+        let index = self.index.write();
+        let mut map = self.key_to_student.write();
+        index
+            .reset()
+            .map_err(|e| anyhow::anyhow!("USearch reset error: {e}"))?;
+        index
+            .reserve(gallery.len().max(20_000))
+            .map_err(|e| anyhow::anyhow!("USearch reserve error: {e}"))?;
+        map.clear();
+        self.next_key.store(1, Ordering::Relaxed);
+
+        for entry in gallery {
+            if entry.embedding.len() != 512 {
+                continue;
+            }
+            let key = self.next_key.fetch_add(1, Ordering::Relaxed);
+            index
+                .add(key, &entry.embedding)
+                .map_err(|e| anyhow::anyhow!("USearch add error: {e}"))?;
+            map.insert(key, entry.id);
+        }
+
+        let _ = index.save("data/gallery.usearch");
+        Ok(())
+    }
+
+    pub fn search(&self, query: &[f32], top_k: usize) -> Vec<(i64, f32)> {
+        if query.len() != 512 || top_k == 0 {
+            return Vec::new();
+        }
+        let index = self.index.read();
+        if index.size() == 0 {
+            return Vec::new();
+        }
+        let map = self.key_to_student.read();
+        match index.search(query, top_k) {
+            Ok(matches) => matches
+                .keys
+                .iter()
+                .zip(matches.distances.iter())
+                .filter_map(|(&key, &distance)| {
+                    map.get(&key)
+                        .map(|&student_id| (student_id, (1.0 - distance).clamp(-1.0, 1.0)))
+                })
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,5 +280,31 @@ mod tests {
         assert_eq!(res.best_id, Some(1));
         assert!(res.best_similarity > 0.99);
         assert_eq!(res.reject_reason, None);
+    }
+
+    #[test]
+    fn test_gallery_index_hnsw_100_faces() {
+        let idx = GalleryIndex::new().expect("init GalleryIndex");
+        let mut entries = Vec::with_capacity(100);
+        for i in 0..100 {
+            let mut emb = vec![0.0_f32; 512];
+            emb[i % 512] = 1.0;
+            emb[(i * 7 + 13) % 512] += 0.35;
+            l2_normalize(&mut emb);
+            entries.push(GalleryEntry {
+                id: (i + 1) as i64,
+                embedding: emb,
+            });
+        }
+        let query = entries[42].embedding.clone();
+        idx.rebuild(entries).expect("rebuild HNSW");
+
+        let t0 = std::time::Instant::now();
+        let hits = idx.search(&query, 5);
+        let elapsed = t0.elapsed();
+        assert!(!hits.is_empty());
+        assert_eq!(hits[0].0, 43);
+        assert!(hits[0].1 > 0.99);
+        assert!(elapsed.as_millis() < 50);
     }
 }

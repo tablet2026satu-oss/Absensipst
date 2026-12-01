@@ -454,6 +454,18 @@ pub(crate) fn init_sqlite_connection(sqlite_path: &Path) -> Result<Connection> {
             "hit_snapshots_json",
             "TEXT NOT NULL DEFAULT '[]'",
         )?;
+        ensure_column(
+            &conn,
+            "anonymous_clusters",
+            "last_hit_at",
+            "INTEGER DEFAULT NULL",
+        )?;
+        ensure_column(
+            &conn,
+            "anonymous_clusters",
+            "last_hit_camera_id",
+            "INTEGER DEFAULT NULL",
+        )?;
         ensure_column(&conn, "cameras", "min_face_size", "INTEGER")?;
         ensure_column(&conn, "cameras", "max_face_size", "INTEGER")?;
         ensure_column(&conn, "cameras", "capture_max_width", "INTEGER")?;

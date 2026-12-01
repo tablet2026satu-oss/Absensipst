@@ -778,11 +778,14 @@ impl DbPool {
                         best_quality_score: f64,
                         hit_snapshots_json: String,
                         status: String,
+                        last_hit_at: Option<i64>,
+                        last_hit_camera_id: Option<i64>,
                     }
                     let clusters: Vec<ClusterRow> = {
                         let mut stmt = tx.prepare(
                             "SELECT id, centroid, hit_count, distinct_days, last_seen,
-                                    best_snapshot_path, best_quality_score, hit_snapshots_json, status
+                                    best_snapshot_path, best_quality_score, hit_snapshots_json, status,
+                                    last_hit_at, last_hit_camera_id
                              FROM anonymous_clusters ORDER BY id ASC",
                         )?;
                         let collected = stmt
@@ -798,6 +801,8 @@ impl DbPool {
                                     best_quality_score: r.get(6)?,
                                     hit_snapshots_json: r.get(7)?,
                                     status: r.get(8)?,
+                                    last_hit_at: r.get(9)?,
+                                    last_hit_camera_id: r.get(10)?,
                                 })
                             })?
                             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -813,168 +818,200 @@ impl DbPool {
 
                     if let Some(matched_id) = match_res.best_id {
                         let cl = clusters.iter().find(|c| c.id == matched_id).unwrap();
-                        let new_hits = cl.hit_count + 1;
-                        let new_days = if cl.last_seen.starts_with(&now.date_str) {
-                            cl.distinct_days
-                        } else {
-                            cl.distinct_days + 1
-                        };
-                        let new_centroid = blend_face_embeddings(
-                            cl.centroid.as_deref(),
-                            emb,
-                            cl.best_quality_score,
-                            input.quality_score,
-                        );
-                        let (new_best_q, new_best_snap, new_best_emb_opt) =
-                            if input.quality_score > cl.best_quality_score {
-                                (
-                                    input.quality_score,
-                                    input
-                                        .snapshot_rel_path
-                                        .clone()
-                                        .filter(|s| !s.is_empty())
-                                        .unwrap_or_else(|| cl.best_snapshot_path.clone()),
-                                    Some(emb.as_slice()),
-                                )
-                            } else {
-                                (cl.best_quality_score, cl.best_snapshot_path.clone(), None)
-                            };
+                        let dedup_window_sec: i64 = 5;
+                        let last_at = cl.last_hit_at.unwrap_or(0);
+                        let last_cam = cl.last_hit_camera_id.unwrap_or(-1);
+                        let now_ts = Utc::now().timestamp();
+                        let skip_hit = last_cam == cam.id && (now_ts - last_at) < dedup_window_sec;
 
-                        let mut hits = serde_json::from_str::<Vec<Value>>(&cl.hit_snapshots_json)
-                            .unwrap_or_default();
-                        if let Some(snap_path) =
-                            input.snapshot_rel_path.as_deref().filter(|s| !s.is_empty())
-                        {
-                            hits.retain(|item| {
-                                item.get("snapshot_path").and_then(Value::as_str) != Some(snap_path)
-                            });
-                            hits.insert(
-                                0,
-                                json!({
-                                    "snapshot_path": snap_path,
-                                    "quality_score": input.quality_score,
-                                    "similarity": (match_res.best_similarity.max(0.0) * 10_000.0).round() / 10_000.0,
-                                    "camera_id": cam.id,
-                                    "detected_at": now.date_time_str,
-                                    "embedding": round_embedding_for_json(emb),
-                                }),
+                        if skip_hit {
+                            remove_snapshot_if_local(data_dir, input.snapshot_rel_path.as_deref());
+                            tx.execute(
+                                "UPDATE anonymous_clusters SET last_seen = ?1 WHERE id = ?2",
+                                params![now.date_time_str, cl.id],
+                            )?;
+                            tracing::debug!(
+                                "Cluster #{}: dedup event dari kamera {} dalam {}s, hit_count tetap {}",
+                                cl.id,
+                                cam.id,
+                                dedup_window_sec,
+                                cl.hit_count
                             );
-                            if hits.len() > CLUSTER_MAX_HITS {
-                                hits.sort_by(|a, b| {
-                                    let ap = a.get("snapshot_path").and_then(Value::as_str)
-                                        == Some(new_best_snap.as_str());
-                                    let bp = b.get("snapshot_path").and_then(Value::as_str)
-                                        == Some(new_best_snap.as_str());
-                                    if ap && !bp {
-                                        return std::cmp::Ordering::Less;
-                                    }
-                                    if !ap && bp {
-                                        return std::cmp::Ordering::Greater;
-                                    }
-                                    let aq = a.get("quality_score").and_then(Value::as_f64).unwrap_or(0.0);
-                                    let bq = b.get("quality_score").and_then(Value::as_f64).unwrap_or(0.0);
-                                    bq.partial_cmp(&aq).unwrap_or(std::cmp::Ordering::Equal)
+                            cluster_id = Some(cl.id);
+                            hit_count_for_ws = cl.hit_count;
+                            promoted_ready_for_ws = false;
+                            mutated = true;
+                        } else {
+                            let new_hits = cl.hit_count + 1;
+                            let new_days = if cl.last_seen.starts_with(&now.date_str) {
+                                cl.distinct_days
+                            } else {
+                                cl.distinct_days + 1
+                            };
+                            let new_centroid = blend_face_embeddings(
+                                cl.centroid.as_deref(),
+                                emb,
+                                cl.best_quality_score,
+                                input.quality_score,
+                            );
+                            let (new_best_q, new_best_snap, new_best_emb_opt) =
+                                if input.quality_score > cl.best_quality_score {
+                                    (
+                                        input.quality_score,
+                                        input
+                                            .snapshot_rel_path
+                                            .clone()
+                                            .filter(|s| !s.is_empty())
+                                            .unwrap_or_else(|| cl.best_snapshot_path.clone()),
+                                        Some(emb.as_slice()),
+                                    )
+                                } else {
+                                    (cl.best_quality_score, cl.best_snapshot_path.clone(), None)
+                                };
+
+                            let mut hits = serde_json::from_str::<Vec<Value>>(&cl.hit_snapshots_json)
+                                .unwrap_or_default();
+                            if let Some(snap_path) =
+                                input.snapshot_rel_path.as_deref().filter(|s| !s.is_empty())
+                            {
+                                hits.retain(|item| {
+                                    item.get("snapshot_path").and_then(Value::as_str) != Some(snap_path)
                                 });
-                                for dropped in hits.drain(CLUSTER_MAX_HITS..) {
-                                    if let Some(dp) =
-                                        dropped.get("snapshot_path").and_then(Value::as_str)
-                                    {
-                                        if dp != new_best_snap {
-                                            remove_snapshot_if_local(data_dir, Some(dp));
+                                hits.insert(
+                                    0,
+                                    json!({
+                                        "snapshot_path": snap_path,
+                                        "quality_score": input.quality_score,
+                                        "similarity": (match_res.best_similarity.max(0.0) * 10_000.0).round() / 10_000.0,
+                                        "camera_id": cam.id,
+                                        "detected_at": now.date_time_str,
+                                        "embedding": round_embedding_for_json(emb),
+                                    }),
+                                );
+                                if hits.len() > CLUSTER_MAX_HITS {
+                                    hits.sort_by(|a, b| {
+                                        let ap = a.get("snapshot_path").and_then(Value::as_str)
+                                            == Some(new_best_snap.as_str());
+                                        let bp = b.get("snapshot_path").and_then(Value::as_str)
+                                            == Some(new_best_snap.as_str());
+                                        if ap && !bp {
+                                            return std::cmp::Ordering::Less;
+                                        }
+                                        if !ap && bp {
+                                            return std::cmp::Ordering::Greater;
+                                        }
+                                        let aq = a.get("quality_score").and_then(Value::as_f64).unwrap_or(0.0);
+                                        let bq = b.get("quality_score").and_then(Value::as_f64).unwrap_or(0.0);
+                                        bq.partial_cmp(&aq).unwrap_or(std::cmp::Ordering::Equal)
+                                    });
+                                    for dropped in hits.drain(CLUSTER_MAX_HITS..) {
+                                        if let Some(dp) =
+                                            dropped.get("snapshot_path").and_then(Value::as_str)
+                                        {
+                                            if dp != new_best_snap {
+                                                remove_snapshot_if_local(data_dir, Some(dp));
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
 
-                        let ready_hits = settings["cluster_ready_hits"].as_i64().unwrap_or(5);
-                        let ready_days = settings["cluster_ready_days"].as_i64().unwrap_or(1);
-                        let promoted = cl.status == "PENDING"
-                            && !new_best_snap.is_empty()
-                            && new_hits >= ready_hits
-                            && new_days >= ready_days;
-                        let new_status = if promoted { "READY" } else { cl.status.as_str() };
+                            let ready_hits = settings["cluster_ready_hits"].as_i64().unwrap_or(5);
+                            let ready_days = settings["cluster_ready_days"].as_i64().unwrap_or(1);
+                            let promoted = cl.status == "PENDING"
+                                && !new_best_snap.is_empty()
+                                && new_hits >= ready_hits
+                                && new_days >= ready_days;
+                            let new_status = if promoted { "READY" } else { cl.status.as_str() };
 
-                        let centroid_blob = encode_embedding_blob(&new_centroid);
-                        if let Some(best_e) = new_best_emb_opt {
-                            let best_blob = encode_embedding_blob(best_e);
-                            tx.execute(
-                                "UPDATE anonymous_clusters
-                                 SET centroid = ?1, hit_count = ?2, distinct_days = ?3,
-                                     last_seen = ?4, last_camera_id = ?5,
-                                     best_snapshot_path = ?6, best_quality_score = ?7,
-                                     best_embedding = ?8, hit_snapshots_json = ?9, status = ?10
-                                 WHERE id = ?11",
-                                params![
-                                    centroid_blob,
-                                    new_hits,
-                                    new_days,
-                                    now.date_time_str,
-                                    cam.id,
-                                    new_best_snap,
-                                    new_best_q,
-                                    best_blob,
-                                    serde_json::to_string(&hits).unwrap_or_else(|_| "[]".into()),
-                                    new_status,
-                                    cl.id
-                                ],
-                            )?;
-                        } else {
-                            tx.execute(
-                                "UPDATE anonymous_clusters
-                                 SET centroid = ?1, hit_count = ?2, distinct_days = ?3,
-                                     last_seen = ?4, last_camera_id = ?5,
-                                     best_snapshot_path = ?6, best_quality_score = ?7,
-                                     hit_snapshots_json = ?8, status = ?9
-                                 WHERE id = ?10",
-                                params![
-                                    centroid_blob,
-                                    new_hits,
-                                    new_days,
-                                    now.date_time_str,
-                                    cam.id,
-                                    new_best_snap,
-                                    new_best_q,
-                                    serde_json::to_string(&hits).unwrap_or_else(|_| "[]".into()),
-                                    new_status,
-                                    cl.id
-                                ],
-                            )?;
-                        }
-
-                        if promoted {
-                            let nid: i64 = tx.query_row(
-                                "SELECT COALESCE(MAX(id), 0) + 1 FROM notifications",
-                                [],
-                                |r| r.get(0),
-                            )?;
-                            tx.execute(
-                                "INSERT INTO notifications (
-                                    id, user_id, role_target, type, title, message, is_read, created_at
-                                 ) VALUES (?1, NULL, 'BK', 'CLUSTER_READY', ?2, ?3, 0, ?4)",
-                                params![
-                                    nid,
-                                    format!("Wajah Anonim #{} Siap Dinamai", cl.id),
-                                    format!(
-                                        "Wajah anonim sudah terdeteksi {}x di kamera sekolah (skor {}%). Mohon diberi nama oleh Guru BK.",
+                            let centroid_blob = encode_embedding_blob(&new_centroid);
+                            if let Some(best_e) = new_best_emb_opt {
+                                let best_blob = encode_embedding_blob(best_e);
+                                tx.execute(
+                                    "UPDATE anonymous_clusters
+                                     SET centroid = ?1, hit_count = ?2, distinct_days = ?3,
+                                         last_seen = ?4, last_camera_id = ?5,
+                                         best_snapshot_path = ?6, best_quality_score = ?7,
+                                         best_embedding = ?8, hit_snapshots_json = ?9, status = ?10,
+                                         last_hit_at = ?11, last_hit_camera_id = ?12
+                                     WHERE id = ?13",
+                                    params![
+                                        centroid_blob,
                                         new_hits,
-                                        (new_best_q * 100.0).round() as i64
-                                    ),
-                                    now.date_time_str
-                                ],
-                            )?;
-                        }
+                                        new_days,
+                                        now.date_time_str,
+                                        cam.id,
+                                        new_best_snap,
+                                        new_best_q,
+                                        best_blob,
+                                        serde_json::to_string(&hits).unwrap_or_else(|_| "[]".into()),
+                                        new_status,
+                                        now_ts,
+                                        cam.id,
+                                        cl.id
+                                    ],
+                                )?;
+                            } else {
+                                tx.execute(
+                                    "UPDATE anonymous_clusters
+                                     SET centroid = ?1, hit_count = ?2, distinct_days = ?3,
+                                         last_seen = ?4, last_camera_id = ?5,
+                                         best_snapshot_path = ?6, best_quality_score = ?7,
+                                         hit_snapshots_json = ?8, status = ?9,
+                                         last_hit_at = ?10, last_hit_camera_id = ?11
+                                     WHERE id = ?12",
+                                    params![
+                                        centroid_blob,
+                                        new_hits,
+                                        new_days,
+                                        now.date_time_str,
+                                        cam.id,
+                                        new_best_snap,
+                                        new_best_q,
+                                        serde_json::to_string(&hits).unwrap_or_else(|_| "[]".into()),
+                                        new_status,
+                                        now_ts,
+                                        cam.id,
+                                        cl.id
+                                    ],
+                                )?;
+                            }
 
-                        cluster_id = Some(cl.id);
-                        hit_count_for_ws = new_hits;
-                        promoted_ready_for_ws = promoted;
-                        mutated = true;
+                            if promoted {
+                                let nid: i64 = tx.query_row(
+                                    "SELECT COALESCE(MAX(id), 0) + 1 FROM notifications",
+                                    [],
+                                    |r| r.get(0),
+                                )?;
+                                tx.execute(
+                                    "INSERT INTO notifications (
+                                        id, user_id, role_target, type, title, message, is_read, created_at
+                                     ) VALUES (?1, NULL, 'BK', 'CLUSTER_READY', ?2, ?3, 0, ?4)",
+                                    params![
+                                        nid,
+                                        format!("Wajah Anonim #{} Siap Dinamai", cl.id),
+                                        format!(
+                                            "Wajah anonim sudah terdeteksi {}x di kamera sekolah (skor {}%). Mohon diberi nama oleh Guru BK.",
+                                            new_hits,
+                                            (new_best_q * 100.0).round() as i64
+                                        ),
+                                        now.date_time_str
+                                    ],
+                                )?;
+                            }
+
+                            cluster_id = Some(cl.id);
+                            hit_count_for_ws = new_hits;
+                            promoted_ready_for_ws = promoted;
+                            mutated = true;
+                        }
                     } else {
                         let new_cid: i64 = tx.query_row(
                             "SELECT COALESCE(MAX(id), 0) + 1 FROM anonymous_clusters",
                             [],
                             |r| r.get(0),
                         )?;
+                        let now_ts = Utc::now().timestamp();
                         let init_snap = input
                             .snapshot_rel_path
                             .clone()
@@ -997,8 +1034,9 @@ impl DbPool {
                             "INSERT INTO anonymous_clusters (
                                 id, centroid, hit_count, distinct_days, first_seen, last_seen,
                                 best_snapshot_path, best_quality_score, best_embedding,
-                                hit_snapshots_json, status, named_student_id, last_camera_id
-                             ) VALUES (?1, ?2, 1, 1, ?3, ?3, ?4, ?5, ?6, ?7, 'PENDING', NULL, ?8)",
+                                hit_snapshots_json, status, named_student_id, last_camera_id,
+                                last_hit_at, last_hit_camera_id
+                             ) VALUES (?1, ?2, 1, 1, ?3, ?3, ?4, ?5, ?6, ?7, 'PENDING', NULL, ?8, ?9, ?8)",
                             params![
                                 new_cid,
                                 emb_blob,
@@ -1007,7 +1045,8 @@ impl DbPool {
                                 input.quality_score,
                                 emb_blob,
                                 hits_json,
-                                cam.id
+                                cam.id,
+                                now_ts
                             ],
                         )?;
                         cluster_id = Some(new_cid);
@@ -1590,4 +1629,68 @@ fn read_camera_by_id_conn(conn: &Connection, id: i64) -> anyhow::Result<Option<C
     )
     .optional()
     .map_err(Into::into)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn test_anonymous_cluster_event_dedup_within_5s() {
+        let tmp = TempDir::new().unwrap();
+        let db = DbPool::open(&tmp.path().join("absensi.sqlite")).unwrap();
+        let now = JakartaNowParts::now();
+        let cam = db
+            .create_camera(
+                "Cam Test",
+                1,
+                "rtsp://127.0.0.1/stream1",
+                "1920x1080",
+                5,
+                true,
+                None,
+                None,
+                None,
+                &now.date_time_str,
+            )
+            .unwrap();
+
+        let mut emb = vec![0.0_f32; 512];
+        emb[0] = 1.0;
+
+        for _ in 0..3 {
+            let res = db
+                .process_internal_face_event_with_ws(
+                    tmp.path(),
+                    FaceEventInput {
+                        camera_id: cam.id,
+                        student_id: None,
+                        similarity: 0.0,
+                        confidence: 0.90,
+                        quality_score: 0.85,
+                        embedding: Some(emb.clone()),
+                        snapshot_rel_path: None,
+                    },
+                    &now,
+                )
+                .unwrap();
+            assert_eq!(res.http_body["ok"], true);
+            assert!(res.http_body["cluster_id"].as_i64().is_some());
+        }
+
+        let (hit_count, last_hit_at, last_hit_cam): (i64, Option<i64>, Option<i64>) = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT hit_count, last_hit_at, last_hit_camera_id FROM anonymous_clusters LIMIT 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .map_err(Into::into)
+            })
+            .unwrap();
+        assert_eq!(hit_count, 1);
+        assert!(last_hit_at.is_some());
+        assert_eq!(last_hit_cam, Some(cam.id));
+    }
 }

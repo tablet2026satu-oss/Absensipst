@@ -1,7 +1,10 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -28,15 +31,42 @@ mod rtsp;
 mod scrfd;
 mod tracker;
 
-use arcface::{cosine_similarity, match_1_to_n, GalleryEntry};
-use pipeline::{rank_largest_and_best_faces, FacePipeline, GateDropStats};
+use arcface::{cosine_similarity, match_1_to_n, GalleryEntry, GalleryIndex, MatchOutcome};
+use pipeline::{rank_largest_and_best_faces, AnalyzedFace, FacePipeline, GateDropStats};
 use quality::{resolve_adaptive_threshold, QualityConfig};
 use tracker::{BBox, IoUTracker, TrackVoteBuffer};
 
+struct PipelinePool {
+    sessions: Vec<Mutex<FacePipeline>>,
+    next: AtomicUsize,
+}
+
+impl PipelinePool {
+    fn new(pipelines: Vec<FacePipeline>) -> Self {
+        Self {
+            sessions: pipelines.into_iter().map(Mutex::new).collect(),
+            next: AtomicUsize::new(0),
+        }
+    }
+
+    async fn analyze(
+        &self,
+        rgb: &RgbImage,
+        cfg: &QualityConfig,
+    ) -> anyhow::Result<(Vec<AnalyzedFace>, Option<&'static str>, GateDropStats)> {
+        let idx = self.next.fetch_add(1, Ordering::Relaxed) % self.sessions.len();
+        let mut pipe = self.sessions[idx].lock().await;
+        let mut stats = GateDropStats::default();
+        let (faces, reason) = pipe.analyze_image(rgb, cfg, &mut stats)?;
+        Ok((faces, reason, stats))
+    }
+}
+
 #[derive(Clone)]
 struct AppState {
-    pipeline: Arc<Mutex<FacePipeline>>,
+    pipeline_pool: Arc<PipelinePool>,
     gallery: Arc<RwLock<Vec<GalleryEntry>>>,
+    gallery_index: Arc<GalleryIndex>,
     quality_cfg: Arc<RwLock<QualityConfig>>,
     settings_raw: Arc<RwLock<BackendSettings>>,
     backend_url: Arc<RwLock<String>>,
@@ -79,26 +109,26 @@ impl Default for BackendSettings {
     fn default() -> Self {
         Self {
             threshold_confidence: 0.60,
-            threshold_recognition: 0.70,
-            threshold_clustering: 0.70,
-            match_margin_min: 0.08,
-            vote_threshold: 0.65,
+            threshold_recognition: 0.62,
+            threshold_clustering: 0.62,
+            match_margin_min: 0.10,
+            vote_threshold: 0.62,
             vote_window_sec: 10.0,
             adaptive_threshold_enabled: true,
-            threshold_high_quality: 0.60,
-            threshold_mid_quality: 0.75,
-            min_face_size: 320.0,
+            threshold_high_quality: 0.55,
+            threshold_mid_quality: 0.66,
+            min_face_size: 120.0,
             max_face_size: 0.0,
-            blur_threshold: 100.0,
-            max_yaw_deg: 30.0,
-            max_pitch_deg: 25.0,
-            min_face_brightness: 48.0,
-            min_snapshot_quality: 0.70,
-            capture_max_width: 1920,
-            capture_jpeg_quality: 92,
+            blur_threshold: 40.0,
+            max_yaw_deg: 42.0,
+            max_pitch_deg: 32.0,
+            min_face_brightness: 32.0,
+            min_snapshot_quality: 0.55,
+            capture_max_width: 0,
+            capture_jpeg_quality: 96,
             weight_confidence: 0.30,
-            weight_size: 0.25,
-            weight_sharpness: 0.25,
+            weight_size: 0.20,
+            weight_sharpness: 0.30,
             weight_frontal: 0.20,
             debug_detection: false,
         }
@@ -123,6 +153,8 @@ impl From<&BackendSettings> for QualityConfig {
             threshold_recognition: s.threshold_recognition,
             threshold_high_quality: s.threshold_high_quality,
             threshold_mid_quality: s.threshold_mid_quality,
+            min_quality_threshold: None,
+            high_quality_cutoff: None,
         }
     }
 }
@@ -299,7 +331,7 @@ async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
     let g_size = state.gallery.read().await.len();
     let cams = state.camera_tasks.lock().await.len();
     let (has_lmk, detector_name) = {
-        let pipe = state.pipeline.lock().await;
+        let pipe = state.pipeline_pool.sessions[0].lock().await;
         (pipe.landmarker.has_landmark_model(), pipe.detector_name)
     };
 
@@ -351,7 +383,7 @@ async fn enroll_or_embed(
 
     let mut stats = GateDropStats::default();
     let (faces, reject_reason) = {
-        let mut pipe = state.pipeline.lock().await;
+        let mut pipe = state.pipeline_pool.sessions[0].lock().await;
         pipe.analyze_image(&img, &cfg, &mut stats).map_err(|e| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -399,7 +431,7 @@ async fn compare_faces(
     let mut cfg = state.quality_cfg.read().await.clone();
     cfg.min_face_size = cfg.min_face_size.min(120.0);
     let (faces1, r1, faces2, r2) = {
-        let mut pipe = state.pipeline.lock().await;
+        let mut pipe = state.pipeline_pool.sessions[0].lock().await;
         let mut s1 = GateDropStats::default();
         let mut s2 = GateDropStats::default();
         let (f1, rej1) = pipe.analyze_image(&img1, &cfg, &mut s1).map_err(|e| {
@@ -481,7 +513,10 @@ async fn sync_gallery_and_settings(state: &AppState) {
                             }
                         })
                         .collect();
-                    *state.gallery.write().await = entries;
+                    *state.gallery.write().await = entries.clone();
+                    if let Err(e) = state.gallery_index.rebuild(entries) {
+                        tracing::warn!("Gagal rebuild HNSW GalleryIndex: {e}");
+                    }
                 }
                 *state.backend_diag.write().await = (true, None);
             }
@@ -750,24 +785,39 @@ async fn process_camera_rgb_frame(
         cfg.max_face_size = (cam_max_face * scale_ratio).max(cfg.min_face_size);
     }
 
-    let mut stats = GateDropStats::default();
-    let analyze_res = {
-        let mut pipe = state.pipeline.lock().await;
-        pipe.analyze_image(rgb, &cfg, &mut stats)
-    };
-
-    metrics.raw_faces_seen += stats.total_raw;
-    let dropped_here = stats.dropped_confidence
-        + stats.dropped_landmark
-        + stats.dropped_size
-        + stats.dropped_blur
-        + stats.dropped_dark
-        + stats.dropped_pose;
-    metrics.dropped_filter += dropped_here;
-    metrics.accumulate_gate_stats(&stats);
+    let analyze_res = state.pipeline_pool.analyze(rgb, &cfg).await;
 
     let faces = match analyze_res {
-        Ok((f, _)) => f,
+        Ok((f, _, stats)) => {
+            metrics.raw_faces_seen += stats.total_raw;
+            let dropped_here = stats.dropped_confidence
+                + stats.dropped_landmark
+                + stats.dropped_size
+                + stats.dropped_blur
+                + stats.dropped_dark
+                + stats.dropped_pose;
+            metrics.dropped_filter += dropped_here;
+            metrics.accumulate_gate_stats(&stats);
+
+            if stats.total_raw > 0 && f.is_empty() && now_sec - metrics.last_drop_log_sec >= 15.0
+            {
+                metrics.last_drop_log_sec = now_sec;
+                tracing::info!(
+                    "Camera #{cam_id} ({}x{}, min_face={:.0}px): {} wajah mentah ditolak filter [size={}, blur={}, dark={}, pose={}, conf={}, lmk={}]",
+                    rgb.width(),
+                    rgb.height(),
+                    cfg.min_face_size,
+                    stats.total_raw,
+                    stats.dropped_size,
+                    stats.dropped_blur,
+                    stats.dropped_dark,
+                    stats.dropped_pose,
+                    stats.dropped_confidence,
+                    stats.dropped_landmark
+                );
+            }
+            f
+        }
         Err(e) => {
             tracing::warn!("Camera #{cam_id}: face pipeline error: {e}");
             flush_detection_stats_if_due(state, client, cam_id, now_sec, metrics).await;
@@ -791,22 +841,6 @@ async fn process_camera_rgb_frame(
     }
 
     if faces.is_empty() {
-        if stats.total_raw > 0 && now_sec - metrics.last_drop_log_sec >= 15.0 {
-            metrics.last_drop_log_sec = now_sec;
-            tracing::info!(
-                "Camera #{cam_id} ({}x{}, min_face={:.0}px): {} wajah mentah ditolak filter [size={}, blur={}, dark={}, pose={}, conf={}, lmk={}]",
-                rgb.width(),
-                rgb.height(),
-                cfg.min_face_size,
-                stats.total_raw,
-                stats.dropped_size,
-                stats.dropped_blur,
-                stats.dropped_dark,
-                stats.dropped_pose,
-                stats.dropped_confidence,
-                stats.dropped_landmark
-            );
-        }
         flush_detection_stats_if_due(state, client, cam_id, now_sec, metrics).await;
         if now_sec - metrics.last_hb_sec >= 10.0 {
             metrics.last_hb_sec = now_sec;
@@ -846,6 +880,20 @@ async fn process_camera_rgb_frame(
         if !tracker.can_dispatch(tid, now_sec) {
             continue;
         }
+        if let Some(reason) = is_plausible_face(f.bbox, rgb.width(), rgb.height(), cfg.min_face_size)
+        {
+            if now_sec - metrics.last_drop_log_sec >= 15.0 {
+                metrics.last_drop_log_sec = now_sec;
+                let bbox_width = f.bbox[2] - f.bbox[0];
+                let bbox_height = f.bbox[3] - f.bbox[1];
+                let cy_normalized =
+                    ((f.bbox[1] + f.bbox[3]) * 0.5) / (rgb.height().max(1) as f32);
+                tracing::info!(
+                    "Camera #{cam_id}: ditolak ({reason}) - bbox {bbox_width:.0}x{bbox_height:.0}px, pos_y={cy_normalized:.2}"
+                );
+            }
+            continue;
+        }
         let (adaptive_ok, rec_thresh, _) = resolve_adaptive_threshold(f.quality_score, &cfg);
         if f.quality_score < s_raw_now.min_snapshot_quality || !adaptive_ok {
             if now_sec - metrics.last_drop_log_sec >= 15.0 {
@@ -860,12 +908,36 @@ async fn process_camera_rgb_frame(
             continue;
         }
 
-        let m = match_1_to_n(
-            &f.embedding,
-            &gallery,
-            rec_thresh,
-            s_raw_now.match_margin_min,
-        );
+        let hnsw_candidates = state.gallery_index.search(&f.embedding, 5);
+        let hnsw_outcome: Option<MatchOutcome> =
+            if let Some(&(top1_id, top1_sim)) = hnsw_candidates.first() {
+                let top2_sim = hnsw_candidates.get(1).map(|&(_, s)| s).unwrap_or(0.0);
+                let margin = (top1_sim - top2_sim).max(0.0);
+                let passes_margin = gallery.len() <= 1
+                    || top2_sim <= 0.0
+                    || margin >= s_raw_now.match_margin_min;
+                if top1_sim >= rec_thresh && passes_margin {
+                    Some(MatchOutcome {
+                        best_id: Some(top1_id),
+                        best_similarity: top1_sim,
+                        second_similarity: top2_sim.max(0.0),
+                        margin,
+                        reject_reason: None,
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+        let m = hnsw_outcome.unwrap_or_else(|| {
+            match_1_to_n(
+                &f.embedding,
+                &gallery,
+                rec_thresh,
+                s_raw_now.match_margin_min,
+            )
+        });
         let recognized_id = if let Some(sid) = m.best_id {
             let (confirmed, _) = vote_buf.record_and_evaluate(
                 tid,
@@ -881,6 +953,23 @@ async fn process_camera_rgb_frame(
             }
             Some(sid)
         } else {
+            const ANON_SENTINEL: i64 = -1;
+            let (confirmed, _) = vote_buf.record_and_evaluate(
+                tid,
+                ANON_SENTINEL,
+                1.0,
+                now_sec,
+                s_raw_now.vote_threshold,
+                s_raw_now.vote_window_sec,
+                2,
+            );
+            if !confirmed {
+                tracing::debug!(
+                    "Camera #{cam_id}: anonim {:.0}px ditahan vote (belum 2/2)",
+                    f.face_size_px
+                );
+                continue;
+            }
             None
         };
 
@@ -931,7 +1020,8 @@ async fn process_camera_rgb_frame(
                         tracing::info!(
                             "Camera #{cam_id}: face-event terkirim (student_id={:?}, cluster_id={}, q={:.3}, sim={:.3})",
                             recognized_id,
-                            body.get("anonymous_cluster_id")
+                            body.get("cluster_id")
+                                .or_else(|| body.get("anonymous_cluster_id"))
                                 .and_then(|v| v.as_i64())
                                 .map(|id| id.to_string())
                                 .unwrap_or_else(|| "-".to_string()),
@@ -1195,6 +1285,31 @@ fn resolve_blazeface_detector_config(
     (primary_path, requested_full_range, None)
 }
 
+fn is_plausible_face(
+    bbox: [f32; 4],
+    _frame_w: u32,
+    frame_h: u32,
+    min_px: f32,
+) -> Option<&'static str> {
+    let bw = bbox[2] - bbox[0];
+    let bh = bbox[3] - bbox[1];
+    if bw < min_px || bh < min_px {
+        return Some("too_small");
+    }
+    let ratio = bw / bh.max(1.0);
+    if !(0.65..=1.40).contains(&ratio) {
+        return Some("aspect_ratio");
+    }
+    let cy = ((bbox[1] + bbox[3]) * 0.5) / (frame_h.max(1) as f32);
+    if !(0.06..=0.92).contains(&cy) {
+        return Some("position_y");
+    }
+    if bh > (frame_h as f32) * 0.60 {
+        return Some("too_large");
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1220,6 +1335,30 @@ mod tests {
         assert!(warn.is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_is_plausible_face_filters_non_face_regions() {
+        // Wajah normal di tengah frame lolos
+        assert_eq!(
+            is_plausible_face([500.0, 300.0, 660.0, 480.0], 1920, 1080, 120.0),
+            None
+        );
+        // Kotak terlalu lebar/pendek di kaki gagal too_small / aspect_ratio
+        assert_eq!(
+            is_plausible_face([0.0, 1000.0, 200.0, 1100.0], 1920, 1080, 120.0),
+            Some("too_small")
+        );
+        // Bbox proporsional (>= min_px, aspect valid) di tepi paling bawah frame -> position_y
+        assert_eq!(
+            is_plausible_face([100.0, 960.0, 250.0, 1100.0], 1920, 1080, 120.0),
+            Some("position_y")
+        );
+        // Bbox punggung/tubuh terlalu besar > 60% tinggi frame -> too_large
+        assert_eq!(
+            is_plausible_face([400.0, 100.0, 1100.0, 900.0], 1920, 1080, 120.0),
+            Some("too_large")
+        );
     }
 }
 
@@ -1264,20 +1403,39 @@ async fn main() -> anyhow::Result<()> {
     });
     let face_port = std::env::var("FACE_PORT").unwrap_or_else(|_| "8001".into());
 
-    let pipeline = FacePipeline::load(
-        Some(&scrfd_path),
-        &det_path,
-        &lmk_path,
-        &arc_path,
-        4,
-        full_range,
-    )?;
-    let detector_name = pipeline.detector_name;
+    let pool_size = std::env::var("FACE_PIPELINE_POOL_SIZE")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or_else(|| num_cpus::get_physical().saturating_sub(1).max(1).min(8))
+        .max(1);
+    let mut pipelines = Vec::with_capacity(pool_size);
+    for _ in 0..pool_size {
+        pipelines.push(FacePipeline::load(
+            Some(&scrfd_path),
+            &det_path,
+            &lmk_path,
+            &arc_path,
+            4,
+            full_range,
+        )?);
+    }
+    let detector_name = pipelines[0].detector_name;
+    let default_settings = BackendSettings::default();
+    let default_quality = QualityConfig::from(&default_settings);
+    tracing::info!(
+        "face-service-rs config: FACE_PIPELINE_POOL_SIZE={}, min_face={:.0}, capture_max_w={}",
+        pool_size,
+        default_settings.min_face_size,
+        default_settings.capture_max_width
+    );
+
+    let gallery_index = Arc::new(GalleryIndex::new()?);
     let state = AppState {
-        pipeline: Arc::new(Mutex::new(pipeline)),
+        pipeline_pool: Arc::new(PipelinePool::new(pipelines)),
         gallery: Arc::new(RwLock::new(Vec::new())),
-        quality_cfg: Arc::new(RwLock::new(QualityConfig::default())),
-        settings_raw: Arc::new(RwLock::new(BackendSettings::default())),
+        gallery_index,
+        quality_cfg: Arc::new(RwLock::new(default_quality)),
+        settings_raw: Arc::new(RwLock::new(default_settings)),
         backend_url: Arc::new(RwLock::new(backend_url.trim_end_matches('/').to_string())),
         backend_diag: Arc::new(RwLock::new((false, None))),
         camera_tasks: Arc::new(Mutex::new(HashMap::new())),

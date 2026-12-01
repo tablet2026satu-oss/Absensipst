@@ -17,6 +17,8 @@ pub struct QualityConfig {
     pub threshold_recognition: f32,
     pub threshold_high_quality: f32,
     pub threshold_mid_quality: f32,
+    pub min_quality_threshold: Option<f32>,
+    pub high_quality_cutoff: Option<f32>,
 }
 
 impl Default for QualityConfig {
@@ -37,6 +39,8 @@ impl Default for QualityConfig {
             threshold_recognition: 0.70,
             threshold_high_quality: 0.60,
             threshold_mid_quality: 0.75,
+            min_quality_threshold: None,
+            high_quality_cutoff: None,
         }
     }
 }
@@ -198,7 +202,8 @@ pub fn compute_quality_score(
     cfg: &QualityConfig,
 ) -> f32 {
     let conf = confidence.clamp(0.0, 1.0);
-    let size_norm = (face_size_px / 160.0).clamp(0.0, 1.0);
+    let size_denom = (cfg.min_face_size * 1.5).max(120.0);
+    let size_norm = (face_size_px / size_denom).clamp(0.0, 1.0);
     let sharp = sharpness_norm.clamp(0.0, 1.0);
     let frontal = frontal_score.clamp(0.0, 1.0);
     let total_w =
@@ -213,13 +218,15 @@ pub fn compute_quality_score(
 }
 
 pub fn resolve_adaptive_threshold(quality: f32, cfg: &QualityConfig) -> (bool, f32, &'static str) {
-    if quality < 0.70 {
+    let min_q = cfg.min_quality_threshold.unwrap_or(0.50);
+    let high_q = cfg.high_quality_cutoff.unwrap_or(0.75);
+    if quality < min_q {
         return (false, 1.0, "low_quality");
     }
     if !cfg.adaptive_threshold_enabled {
         return (true, cfg.threshold_recognition, "fixed");
     }
-    if quality >= 0.85 {
+    if quality >= high_q {
         (true, cfg.threshold_high_quality, "high_quality")
     } else {
         (true, cfg.threshold_mid_quality, "mid_quality")
@@ -230,6 +237,24 @@ pub fn resolve_adaptive_threshold(quality: f32, cfg: &QualityConfig) -> (bool, f
 mod tests {
     use super::*;
     use image::Rgb;
+
+    fn calibrated_cctv_cfg() -> QualityConfig {
+        QualityConfig {
+            min_face_size: 120.0,
+            blur_threshold: 40.0,
+            max_yaw_deg: 42.0,
+            max_pitch_deg: 32.0,
+            min_face_brightness: 32.0,
+            weight_confidence: 0.30,
+            weight_size: 0.20,
+            weight_sharpness: 0.30,
+            weight_frontal: 0.20,
+            threshold_recognition: 0.62,
+            threshold_high_quality: 0.55,
+            threshold_mid_quality: 0.66,
+            ..QualityConfig::default()
+        }
+    }
 
     #[test]
     fn test_frontal_pose_and_adaptive_threshold() {
@@ -245,18 +270,22 @@ mod tests {
         assert!(pitch < 5.0);
         assert!(score > 0.9);
 
-        let cfg = QualityConfig::default();
-        assert_eq!(resolve_adaptive_threshold(0.65, &cfg), (false, 1.0, "low_quality"));
-        assert_eq!(resolve_adaptive_threshold(0.88, &cfg), (true, 0.60, "high_quality"));
-        assert_eq!(resolve_adaptive_threshold(0.76, &cfg), (true, 0.75, "mid_quality"));
+        let cfg = calibrated_cctv_cfg();
+        assert_eq!(resolve_adaptive_threshold(0.45, &cfg), (false, 1.0, "low_quality"));
+        assert_eq!(resolve_adaptive_threshold(0.80, &cfg), (true, 0.55, "high_quality"));
+        assert_eq!(resolve_adaptive_threshold(0.65, &cfg), (true, 0.66, "mid_quality"));
     }
 
     #[test]
-    fn test_compute_quality_score_aligns_with_backend_160px_scale() {
-        let cfg = QualityConfig::default();
-        let q = compute_quality_score(0.86, 140.0, 0.85, 0.90, &cfg);
-        assert!(q >= 0.80, "expected >= 0.80 for 140px CCTV face, got {q}");
-        let (ok, _, _) = resolve_adaptive_threshold(q, &cfg);
+    fn test_compute_quality_score_adaptive_size_norm() {
+        let cfg = calibrated_cctv_cfg();
+        // min_face_size=120 -> size_denom=180; face_size_px=180 -> size_norm=1.0
+        let q180 = compute_quality_score(0.80, 180.0, 0.80, 0.80, &cfg);
+        assert!((q180 - 0.84).abs() < 1e-4, "expected 0.84, got {q180}");
+        // face_size_px=90 -> size_norm=0.5; delta = 0.20 * (1.0 - 0.5) = 0.10
+        let q90 = compute_quality_score(0.80, 90.0, 0.80, 0.80, &cfg);
+        assert!((q90 - 0.74).abs() < 1e-4, "expected 0.74, got {q90}");
+        let (ok, _, _) = resolve_adaptive_threshold(q90, &cfg);
         assert!(ok);
     }
 

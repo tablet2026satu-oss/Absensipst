@@ -24,9 +24,14 @@ impl ScrfdDetector {
             .with_inter_threads(1)?
             .commit_from_file(model_path)
             .with_context(|| format!("Gagal memuat model InsightFace SCRFD ONNX: {model_path}"))?;
+        let input_size = std::env::var("SCRFD_INPUT_SIZE")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(640)
+            .clamp(320, 1280);
         Ok(Self {
             session,
-            input_size: 640,
+            input_size,
         })
     }
 
