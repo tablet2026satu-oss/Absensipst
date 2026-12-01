@@ -405,7 +405,7 @@ pub fn compute_quality_score(
 }
 
 pub fn passes_snapshot_quality_threshold(quality_score: f64, min_quality: f64) -> (bool, f64) {
-    let threshold = ((min_quality * 100.0).round() / 100.0).clamp(0.7, 0.99);
+    let threshold = ((min_quality * 100.0).round() / 100.0).clamp(0.50, 0.99);
     let score = if quality_score.is_finite() {
         quality_score
     } else {

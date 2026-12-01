@@ -367,7 +367,7 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(set_res["settings"]["school_name"], "SMKN 1 Produksi");
-        assert_eq!(set_res["settings"]["min_snapshot_quality"], 0.7);
+        assert_eq!(set_res["settings"]["min_snapshot_quality"], 0.5);
         assert_eq!(set_res["settings"]["capture_max_width"], 1920);
         assert_eq!(set_res["settings"]["capture_jpeg_quality"], 98);
 

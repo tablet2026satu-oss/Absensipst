@@ -474,6 +474,7 @@ pub(crate) fn init_sqlite_connection(sqlite_path: &Path) -> Result<Connection> {
         ensure_column(&conn, "wa_accounts", "last_error", "TEXT")?;
 
     ensure_initial_seed(&conn)?;
+    migrate_settings_v2(&conn)?;
 
     Ok(conn)
 }
@@ -2121,33 +2122,35 @@ fn ensure_initial_seed(conn: &Connection) -> Result<()> {
 
 pub fn default_settings_json() -> Value {
     let mut m = Map::new();
+    m.insert("settings_version".into(), json!(2));
     m.insert("school_name".into(), json!("SMK Negeri Unggulan"));
     m.insert("threshold_confidence".into(), json!(0.60));
-    m.insert("threshold_recognition".into(), json!(0.70));
-    m.insert("threshold_clustering".into(), json!(0.70));
-    m.insert("match_margin_min".into(), json!(0.08));
-    m.insert("vote_threshold".into(), json!(0.65));
+    m.insert("threshold_recognition".into(), json!(0.62));
+    m.insert("threshold_clustering".into(), json!(0.62));
+    m.insert("match_margin_min".into(), json!(0.10));
+    m.insert("vote_threshold".into(), json!(0.62));
     m.insert("vote_window_sec".into(), json!(10));
     m.insert("adaptive_threshold_enabled".into(), json!(true));
-    m.insert("threshold_high_quality".into(), json!(0.60));
-    m.insert("threshold_mid_quality".into(), json!(0.75));
-    m.insert("min_face_size".into(), json!(320));
+    m.insert("threshold_high_quality".into(), json!(0.55));
+    m.insert("threshold_mid_quality".into(), json!(0.66));
+    m.insert("min_face_size".into(), json!(120.0));
     m.insert("max_face_size".into(), json!(0));
-    m.insert("blur_threshold".into(), json!(100));
-    m.insert("max_yaw_deg".into(), json!(30));
-    m.insert("max_pitch_deg".into(), json!(25));
+    m.insert("blur_threshold".into(), json!(40.0));
+    m.insert("max_yaw_deg".into(), json!(42.0));
+    m.insert("max_pitch_deg".into(), json!(32.0));
+    m.insert("min_face_brightness".into(), json!(32.0));
     m.insert("debug_detection".into(), json!(false));
-    m.insert("min_snapshot_quality".into(), json!(0.70));
-    m.insert("capture_max_width".into(), json!(1920));
-    m.insert("capture_jpeg_quality".into(), json!(92));
+    m.insert("min_snapshot_quality".into(), json!(0.55));
+    m.insert("capture_max_width".into(), json!(0));
+    m.insert("capture_jpeg_quality".into(), json!(96));
     m.insert("cluster_ready_hits".into(), json!(5));
     m.insert("cluster_ready_days".into(), json!(1));
     m.insert("cluster_sighting_interval_min".into(), json!(30));
     m.insert("cluster_archive_days".into(), json!(90));
     m.insert("cluster_delete_days".into(), json!(180));
     m.insert("weight_confidence".into(), json!(0.30));
-    m.insert("weight_size".into(), json!(0.25));
-    m.insert("weight_sharpness".into(), json!(0.25));
+    m.insert("weight_size".into(), json!(0.20));
+    m.insert("weight_sharpness".into(), json!(0.30));
     m.insert("weight_frontal".into(), json!(0.20));
     m.insert("cutoff_keluar".into(), json!("18:00:00"));
     m.insert("wa_provider".into(), json!("WA_WEB"));
@@ -2166,6 +2169,53 @@ pub fn default_settings_json() -> Value {
     m.insert("last_nightly_reembed_summary".into(), Value::Null);
     m.insert("production_mode".into(), json!(true));
     Value::Object(m)
+}
+
+fn migrate_settings_v2(conn: &Connection) -> Result<()> {
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM settings WHERE key = 'app_settings'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(raw) = existing else {
+        return Ok(());
+    };
+    let Ok(mut parsed) = serde_json::from_str::<Value>(&raw) else {
+        return Ok(());
+    };
+    let Some(m) = parsed.as_object_mut() else {
+        return Ok(());
+    };
+    let ver = m.get("settings_version").and_then(|v| v.as_i64()).unwrap_or(1);
+    if ver >= 2 {
+        return Ok(());
+    }
+
+    m.insert("threshold_recognition".into(), json!(0.62));
+    m.insert("threshold_clustering".into(), json!(0.62));
+    m.insert("match_margin_min".into(), json!(0.10));
+    m.insert("vote_threshold".into(), json!(0.62));
+    m.insert("threshold_high_quality".into(), json!(0.55));
+    m.insert("threshold_mid_quality".into(), json!(0.66));
+    m.insert("min_face_size".into(), json!(120.0));
+    m.insert("blur_threshold".into(), json!(40.0));
+    m.insert("max_yaw_deg".into(), json!(42.0));
+    m.insert("max_pitch_deg".into(), json!(32.0));
+    m.insert("min_face_brightness".into(), json!(32.0));
+    m.insert("min_snapshot_quality".into(), json!(0.55));
+    m.insert("capture_max_width".into(), json!(0));
+    m.insert("capture_jpeg_quality".into(), json!(96));
+    m.insert("weight_size".into(), json!(0.20));
+    m.insert("weight_sharpness".into(), json!(0.30));
+    m.insert("settings_version".into(), json!(2));
+
+    conn.execute(
+        "UPDATE settings SET value_json = ?1 WHERE key = 'app_settings'",
+        params![serde_json::to_string(&parsed)?],
+    )?;
+    Ok(())
 }
 
 fn clamp_f64_2(v: Option<&Value>, min: f64, max: f64, default: f64) -> f64 {
@@ -2205,16 +2255,17 @@ pub(crate) fn merge_and_normalize_settings(raw_json: Option<&str>) -> Value {
     }
     if let Some(m) = base.as_object_mut() {
         let tc = clamp_f64_2(m.get("threshold_confidence"), 0.35, 0.99, 0.60);
-        let mm = clamp_f64_2(m.get("match_margin_min"), 0.0, 0.5, 0.08);
-        let vt = clamp_f64_2(m.get("vote_threshold"), 0.3, 0.95, 0.65);
+        let mm = clamp_f64_2(m.get("match_margin_min"), 0.0, 0.5, 0.10);
+        let vt = clamp_f64_2(m.get("vote_threshold"), 0.3, 0.95, 0.62);
         let vw = clamp_i64(m.get("vote_window_sec"), 2, 60, 10);
-        let thq = clamp_f64_2(m.get("threshold_high_quality"), 0.4, 0.95, 0.60);
-        let tmq = clamp_f64_2(m.get("threshold_mid_quality"), 0.4, 0.99, 0.75);
-        let blur = clamp_i64(m.get("blur_threshold"), 10, 2000, 100);
-        let yaw = clamp_i64(m.get("max_yaw_deg"), 5, 65, 30);
-        let pitch = clamp_i64(m.get("max_pitch_deg"), 5, 65, 25);
-        let msq = clamp_f64_2(m.get("min_snapshot_quality"), 0.7, 0.99, 0.7);
-        let min_fs = clamp_i64(m.get("min_face_size"), 16, 4096, 320);
+        let thq = clamp_f64_2(m.get("threshold_high_quality"), 0.4, 0.95, 0.55);
+        let tmq = clamp_f64_2(m.get("threshold_mid_quality"), 0.4, 0.99, 0.66);
+        let blur = clamp_i64(m.get("blur_threshold"), 10, 2000, 40);
+        let yaw = clamp_i64(m.get("max_yaw_deg"), 5, 65, 42);
+        let pitch = clamp_i64(m.get("max_pitch_deg"), 5, 65, 32);
+        let bright = clamp_i64(m.get("min_face_brightness"), 20, 120, 32);
+        let msq = clamp_f64_2(m.get("min_snapshot_quality"), 0.50, 0.99, 0.55);
+        let min_fs = clamp_i64(m.get("min_face_size"), 64, 2000, 120);
         let raw_max_fs = m
             .get("max_face_size")
             .and_then(|x| x.as_f64())
@@ -2223,21 +2274,21 @@ pub(crate) fn merge_and_normalize_settings(raw_json: Option<&str>) -> Value {
         let max_fs = if raw_max_fs <= 0.0 {
             0
         } else {
-            (raw_max_fs.round() as i64).clamp(16, 4096).max(min_fs)
+            (raw_max_fs.round() as i64).clamp(64, 4096).max(min_fs)
         };
         let raw_cw = m
             .get("capture_max_width")
             .and_then(|x| x.as_f64())
             .filter(|n| n.is_finite())
             .map(|n| n.round() as i64)
-            .unwrap_or(1920);
+            .unwrap_or(0);
         let cw = if raw_cw <= 0 {
             0
         } else {
             let c = raw_cw.clamp(320, 7680);
             if c % 2 == 0 { c } else { c - 1 }
         };
-        let jq = clamp_i64(m.get("capture_jpeg_quality"), 50, 98, 92);
+        let jq = clamp_i64(m.get("capture_jpeg_quality"), 50, 98, 96);
         let brc = clamp_i64(m.get("backup_retention_count"), 1, 5, 2);
         let adaptive = m
             .get("adaptive_threshold_enabled")
@@ -2261,9 +2312,10 @@ pub(crate) fn merge_and_normalize_settings(raw_json: Option<&str>) -> Value {
         m.insert("blur_threshold".into(), json!(blur));
         m.insert("max_yaw_deg".into(), json!(yaw));
         m.insert("max_pitch_deg".into(), json!(pitch));
+        m.insert("min_face_brightness".into(), json!(bright));
         m.insert("debug_detection".into(), json!(debug_det));
         m.insert("min_snapshot_quality".into(), json!(msq));
-        m.insert("min_face_size".into(), json!(min_fs));
+        m.insert("min_face_size".into(), json!(min_fs as f64));
         m.insert("max_face_size".into(), json!(max_fs));
         m.insert("capture_max_width".into(), json!(cw));
         m.insert("capture_jpeg_quality".into(), json!(jq));
@@ -2343,5 +2395,81 @@ mod tests {
         assert!(boot["users"][0].get("password_hash").is_none());
         assert_eq!(boot["schedules"].as_array().unwrap().len(), 6);
         assert_eq!(boot["wa_templates"].as_array().unwrap().len(), 10);
+    }
+
+    #[test]
+    fn test_default_settings_calibrated_and_clamped_for_cctv() {
+        let parsed: Value =
+            serde_json::from_str(&serde_json::to_string(&default_settings_json()).unwrap())
+                .unwrap();
+        assert_eq!(parsed["min_face_size"].as_f64(), Some(120.0));
+        assert_eq!(parsed["min_snapshot_quality"].as_f64(), Some(0.55));
+        assert_eq!(parsed["capture_max_width"].as_i64(), Some(0));
+        assert_eq!(parsed["threshold_recognition"].as_f64(), Some(0.62));
+        assert_eq!(parsed["threshold_clustering"].as_f64(), Some(0.62));
+        assert_eq!(parsed["blur_threshold"].as_f64(), Some(40.0));
+        assert_eq!(parsed["capture_jpeg_quality"].as_i64(), Some(96));
+
+        let normalized = merge_and_normalize_settings(Some(
+            r#"{"min_snapshot_quality":0.30,"min_face_size":32,"capture_max_width":0}"#,
+        ));
+        assert_eq!(normalized["min_snapshot_quality"].as_f64(), Some(0.50));
+        assert_eq!(normalized["min_face_size"].as_f64(), Some(64.0));
+        assert_eq!(normalized["capture_max_width"].as_i64(), Some(0));
+
+        let normalized_upper =
+            merge_and_normalize_settings(Some(r#"{"min_face_size":5000,"capture_max_width":200}"#));
+        assert_eq!(normalized_upper["min_face_size"].as_f64(), Some(2000.0));
+        assert_eq!(normalized_upper["capture_max_width"].as_i64(), Some(320));
+    }
+
+    #[test]
+    fn test_migrate_settings_v2_updates_v1_and_preserves_custom_admin_fields() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("legacy.sqlite");
+        let db = DbPool::open(&db_path).unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE settings SET value_json = ?1 WHERE key = 'app_settings'",
+                params![
+                    json!({
+                        "school_name": "SMK Custom",
+                        "min_face_size": 320,
+                        "min_snapshot_quality": 0.70,
+                        "capture_max_width": 1920,
+                        "vote_window_sec": 15,
+                        "max_face_size": 800,
+                        "debug_detection": true,
+                        "adaptive_threshold_enabled": true
+                    })
+                    .to_string()
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        drop(db);
+
+        let reopened = DbPool::open(&db_path).unwrap();
+        let raw_after: String = reopened
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT value_json FROM settings WHERE key = 'app_settings'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .unwrap();
+        let val: Value = serde_json::from_str(&raw_after).unwrap();
+        assert_eq!(val["settings_version"].as_i64(), Some(2));
+        assert_eq!(val["min_face_size"].as_f64(), Some(120.0));
+        assert_eq!(val["min_snapshot_quality"].as_f64(), Some(0.55));
+        assert_eq!(val["capture_max_width"].as_i64(), Some(0));
+        // Field yang di-customize admin harus tetap utuh
+        assert_eq!(val["vote_window_sec"].as_i64(), Some(15));
+        assert_eq!(val["max_face_size"].as_i64(), Some(800));
+        assert_eq!(val["debug_detection"].as_bool(), Some(true));
+        assert_eq!(val["school_name"].as_str(), Some("SMK Custom"));
     }
 }
