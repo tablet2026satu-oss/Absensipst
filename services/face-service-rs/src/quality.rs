@@ -85,7 +85,7 @@ pub fn compute_face_brightness_stats(img: &RgbImage, bbox: [f32; 4]) -> FaceBrig
             let luma = 0.299 * (p[0] as f64) + 0.587 * (p[1] as f64) + 0.114 * (p[2] as f64);
             sum += luma;
             sum_sq += luma * luma;
-            if luma < 36.0 {
+            if luma < 28.0 {
                 dark_cnt += 1;
             }
             count += 1;
@@ -113,14 +113,14 @@ pub fn compute_face_brightness_stats(img: &RgbImage, bbox: [f32; 4]) -> FaceBrig
 
 /// Tolak/cancel jika wajah hitam/gelap, siluet backlit parah, atau gambar rata hitam/putih tanpa kontras
 pub fn is_face_too_dark_or_flat(stats: FaceBrightnessStats, min_brightness: f32) -> bool {
-    let min_luma = min_brightness.clamp(20.0, 120.0);
+    let min_luma = min_brightness.clamp(16.0, 120.0);
     if stats.mean_luma < min_luma {
         return true;
     }
-    if stats.dark_ratio > 0.70 {
+    if stats.dark_ratio > 0.82 {
         return true;
     }
-    if stats.luma_std < 11.0 {
+    if stats.luma_std < 8.0 {
         return true;
     }
     if stats.mean_luma > 242.0 && stats.luma_std < 12.0 {

@@ -92,17 +92,33 @@ impl MediaPipeLandmarker {
         }
 
         // MediaPipe FaceMesh mengembalikan raw logit (wajah jelas ~ 10..40, belakang kepala/non-wajah < 0).
-        // Terapkan sigmoid: tolak jika probabilitas keberadaan wajah < 0.65
+        // Tolak keras jika probabilitas keberadaan wajah sangat rendah (< 0.25 -> kepala belakang/objek non-wajah).
+        // Jika borderline (0.25..0.55) pada CCTV jarak jauh/miring, izinkan fallback ke 5-keypoint SCRFD bila geometrinya valid.
         if let Some(logit) = score_logit {
             let prob = 1.0 / (1.0 + (-logit.clamp(-50.0, 50.0)).exp());
-            if prob < 0.65 {
+            if prob < 0.25 {
                 return Err(anyhow!(
-                    "FaceMesh face-presence rendah ({prob:.3}, kemungkinan belakang kepala/non-wajah)"
+                    "FaceMesh face-presence sangat rendah ({prob:.3}, kemungkinan belakang kepala/non-wajah)"
+                ));
+            }
+            if prob < 0.55 {
+                if let Some(kps5) = detector_kps5 {
+                    if are_5_landmarks_valid(kps5, bbox) {
+                        return Ok(*kps5);
+                    }
+                }
+                return Err(anyhow!(
+                    "FaceMesh face-presence rendah ({prob:.3}) dan tidak ada 5-keypoint valid"
                 ));
             }
         }
 
         let Some(lm_data) = lm_data_vec else {
+            if let Some(kps5) = detector_kps5 {
+                if are_5_landmarks_valid(kps5, bbox) {
+                    return Ok(*kps5);
+                }
+            }
             return Err(anyhow!("Output landmark FaceMesh tidak ditemukan"));
         };
 
@@ -190,19 +206,19 @@ pub fn are_5_landmarks_valid(lm5: &[[f32; 2]; 5], bbox: [f32; 4]) -> bool {
 
     let inter_eye = (right_eye[0] - left_eye[0]).hypot(right_eye[1] - left_eye[1]);
     let mouth_w = (mouth_r[0] - mouth_l[0]).hypot(mouth_r[1] - mouth_l[1]);
-    if inter_eye < (bw * 0.16).max(4.0) || mouth_w < (bw * 0.14).max(3.0) {
+    if inter_eye < (bw * 0.12).max(4.0) || mouth_w < (bw * 0.10).max(3.0) {
         return false;
     }
 
     let eye_cy = 0.5 * (left_eye[1] + right_eye[1]);
     let mouth_cy = 0.5 * (mouth_l[1] + mouth_r[1]);
     let eye_to_mouth = mouth_cy - eye_cy;
-    if eye_to_mouth < inter_eye * 0.45 || eye_to_mouth > inter_eye * 2.4 {
+    if eye_to_mouth < inter_eye * 0.30 || eye_to_mouth > inter_eye * 2.6 {
         return false;
     }
 
     // Hidung harus berada di bawah garis mata dan di atas garis mulut
-    if nose[1] < eye_cy - 0.15 * inter_eye || nose[1] > mouth_cy + 0.15 * inter_eye {
+    if nose[1] < eye_cy - 0.20 * inter_eye || nose[1] > mouth_cy + 0.20 * inter_eye {
         return false;
     }
 

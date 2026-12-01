@@ -731,7 +731,7 @@ impl DbPool {
             };
 
             let settings = load_settings_tx(&tx)?;
-            let min_q = settings["min_snapshot_quality"].as_f64().unwrap_or(0.55);
+            let min_q = settings["min_snapshot_quality"].as_f64().unwrap_or(0.50);
             let (passed, threshold_q) = passes_snapshot_quality_threshold(input.quality_score, min_q);
             if !passed {
                 remove_snapshot_if_local(data_dir, input.snapshot_rel_path.as_deref());

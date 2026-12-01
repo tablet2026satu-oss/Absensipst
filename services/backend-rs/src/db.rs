@@ -475,6 +475,7 @@ pub(crate) fn init_sqlite_connection(sqlite_path: &Path) -> Result<Connection> {
 
     ensure_initial_seed(&conn)?;
     migrate_settings_v2(&conn)?;
+    migrate_settings_v3(&conn)?;
 
     Ok(conn)
 }
@@ -2122,9 +2123,9 @@ fn ensure_initial_seed(conn: &Connection) -> Result<()> {
 
 pub fn default_settings_json() -> Value {
     let mut m = Map::new();
-    m.insert("settings_version".into(), json!(2));
+    m.insert("settings_version".into(), json!(3));
     m.insert("school_name".into(), json!("SMK Negeri Unggulan"));
-    m.insert("threshold_confidence".into(), json!(0.60));
+    m.insert("threshold_confidence".into(), json!(0.50));
     m.insert("threshold_recognition".into(), json!(0.62));
     m.insert("threshold_clustering".into(), json!(0.62));
     m.insert("match_margin_min".into(), json!(0.10));
@@ -2133,14 +2134,14 @@ pub fn default_settings_json() -> Value {
     m.insert("adaptive_threshold_enabled".into(), json!(true));
     m.insert("threshold_high_quality".into(), json!(0.55));
     m.insert("threshold_mid_quality".into(), json!(0.66));
-    m.insert("min_face_size".into(), json!(120.0));
+    m.insert("min_face_size".into(), json!(72.0));
     m.insert("max_face_size".into(), json!(0));
-    m.insert("blur_threshold".into(), json!(40.0));
-    m.insert("max_yaw_deg".into(), json!(42.0));
-    m.insert("max_pitch_deg".into(), json!(32.0));
-    m.insert("min_face_brightness".into(), json!(32.0));
+    m.insert("blur_threshold".into(), json!(22.0));
+    m.insert("max_yaw_deg".into(), json!(48.0));
+    m.insert("max_pitch_deg".into(), json!(40.0));
+    m.insert("min_face_brightness".into(), json!(24.0));
     m.insert("debug_detection".into(), json!(false));
-    m.insert("min_snapshot_quality".into(), json!(0.55));
+    m.insert("min_snapshot_quality".into(), json!(0.50));
     m.insert("capture_max_width".into(), json!(0));
     m.insert("capture_jpeg_quality".into(), json!(96));
     m.insert("cluster_ready_hits".into(), json!(5));
@@ -2218,6 +2219,44 @@ fn migrate_settings_v2(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn migrate_settings_v3(conn: &Connection) -> Result<()> {
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM settings WHERE key = 'app_settings'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(raw) = existing else {
+        return Ok(());
+    };
+    let Ok(mut parsed) = serde_json::from_str::<Value>(&raw) else {
+        return Ok(());
+    };
+    let Some(m) = parsed.as_object_mut() else {
+        return Ok(());
+    };
+    let ver = m.get("settings_version").and_then(|v| v.as_i64()).unwrap_or(1);
+    if ver >= 3 {
+        return Ok(());
+    }
+
+    m.insert("threshold_confidence".into(), json!(0.50));
+    m.insert("min_face_size".into(), json!(72.0));
+    m.insert("blur_threshold".into(), json!(22.0));
+    m.insert("max_yaw_deg".into(), json!(48.0));
+    m.insert("max_pitch_deg".into(), json!(40.0));
+    m.insert("min_face_brightness".into(), json!(24.0));
+    m.insert("min_snapshot_quality".into(), json!(0.50));
+    m.insert("settings_version".into(), json!(3));
+
+    conn.execute(
+        "UPDATE settings SET value_json = ?1 WHERE key = 'app_settings'",
+        params![serde_json::to_string(&parsed)?],
+    )?;
+    Ok(())
+}
+
 fn clamp_f64_2(v: Option<&Value>, min: f64, max: f64, default: f64) -> f64 {
     let Some(num) = v.and_then(|x| x.as_f64()).filter(|n| n.is_finite()) else {
         return default;
@@ -2254,18 +2293,18 @@ pub(crate) fn merge_and_normalize_settings(raw_json: Option<&str>) -> Value {
         }
     }
     if let Some(m) = base.as_object_mut() {
-        let tc = clamp_f64_2(m.get("threshold_confidence"), 0.35, 0.99, 0.60);
+        let tc = clamp_f64_2(m.get("threshold_confidence"), 0.35, 0.99, 0.50);
         let mm = clamp_f64_2(m.get("match_margin_min"), 0.0, 0.5, 0.10);
         let vt = clamp_f64_2(m.get("vote_threshold"), 0.3, 0.95, 0.62);
         let vw = clamp_i64(m.get("vote_window_sec"), 2, 60, 10);
         let thq = clamp_f64_2(m.get("threshold_high_quality"), 0.4, 0.95, 0.55);
         let tmq = clamp_f64_2(m.get("threshold_mid_quality"), 0.4, 0.99, 0.66);
-        let blur = clamp_i64(m.get("blur_threshold"), 10, 2000, 40);
-        let yaw = clamp_i64(m.get("max_yaw_deg"), 5, 65, 42);
-        let pitch = clamp_i64(m.get("max_pitch_deg"), 5, 65, 32);
-        let bright = clamp_i64(m.get("min_face_brightness"), 20, 120, 32);
-        let msq = clamp_f64_2(m.get("min_snapshot_quality"), 0.50, 0.99, 0.55);
-        let min_fs = clamp_i64(m.get("min_face_size"), 64, 2000, 120);
+        let blur = clamp_i64(m.get("blur_threshold"), 10, 2000, 22);
+        let yaw = clamp_i64(m.get("max_yaw_deg"), 5, 65, 48);
+        let pitch = clamp_i64(m.get("max_pitch_deg"), 5, 65, 40);
+        let bright = clamp_i64(m.get("min_face_brightness"), 16, 120, 24);
+        let msq = clamp_f64_2(m.get("min_snapshot_quality"), 0.50, 0.99, 0.50);
+        let min_fs = clamp_i64(m.get("min_face_size"), 64, 2000, 72);
         let raw_max_fs = m
             .get("max_face_size")
             .and_then(|x| x.as_f64())
@@ -2402,12 +2441,12 @@ mod tests {
         let parsed: Value =
             serde_json::from_str(&serde_json::to_string(&default_settings_json()).unwrap())
                 .unwrap();
-        assert_eq!(parsed["min_face_size"].as_f64(), Some(120.0));
-        assert_eq!(parsed["min_snapshot_quality"].as_f64(), Some(0.55));
+        assert_eq!(parsed["min_face_size"].as_f64(), Some(72.0));
+        assert_eq!(parsed["min_snapshot_quality"].as_f64(), Some(0.50));
         assert_eq!(parsed["capture_max_width"].as_i64(), Some(0));
         assert_eq!(parsed["threshold_recognition"].as_f64(), Some(0.62));
         assert_eq!(parsed["threshold_clustering"].as_f64(), Some(0.62));
-        assert_eq!(parsed["blur_threshold"].as_f64(), Some(40.0));
+        assert_eq!(parsed["blur_threshold"].as_f64(), Some(22.0));
         assert_eq!(parsed["capture_jpeg_quality"].as_i64(), Some(96));
 
         let normalized = merge_and_normalize_settings(Some(
@@ -2462,9 +2501,9 @@ mod tests {
             })
             .unwrap();
         let val: Value = serde_json::from_str(&raw_after).unwrap();
-        assert_eq!(val["settings_version"].as_i64(), Some(2));
-        assert_eq!(val["min_face_size"].as_f64(), Some(120.0));
-        assert_eq!(val["min_snapshot_quality"].as_f64(), Some(0.55));
+        assert_eq!(val["settings_version"].as_i64(), Some(3));
+        assert_eq!(val["min_face_size"].as_f64(), Some(72.0));
+        assert_eq!(val["min_snapshot_quality"].as_f64(), Some(0.50));
         assert_eq!(val["capture_max_width"].as_i64(), Some(0));
         // Field yang di-customize admin harus tetap utuh
         assert_eq!(val["vote_window_sec"].as_i64(), Some(15));

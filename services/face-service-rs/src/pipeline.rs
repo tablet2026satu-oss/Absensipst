@@ -107,7 +107,7 @@ impl FacePipeline {
         cfg: &QualityConfig,
         stats: &mut GateDropStats,
     ) -> Result<(Vec<AnalyzedFace>, Option<&'static str>)> {
-        let raw_thresh = (cfg.min_confidence * 0.85).max(0.42);
+        let raw_thresh = (cfg.min_confidence * 0.85).max(0.38);
         let raw_dets: Vec<RawFaceCandidate> = match &mut self.detector {
             DetectorBackend::Scrfd(det) => det
                 .detect(img, raw_thresh)?
