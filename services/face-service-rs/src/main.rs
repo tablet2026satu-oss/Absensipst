@@ -938,6 +938,10 @@ async fn process_camera_rgb_frame(
                 s_raw_now.match_margin_min,
             )
         });
+        tracing::info!(
+            "Camera #{}: candidate face {:.0}px q={:.3} best_id={:?} sim={:.3}",
+            cam_id, f.face_size_px, f.quality_score, m.best_id, m.best_similarity
+        );
         let recognized_id = if let Some(sid) = m.best_id {
             let (confirmed, _) = vote_buf.record_and_evaluate(
                 tid,
@@ -953,23 +957,6 @@ async fn process_camera_rgb_frame(
             }
             Some(sid)
         } else {
-            const ANON_SENTINEL: i64 = -1;
-            let (confirmed, _) = vote_buf.record_and_evaluate(
-                tid,
-                ANON_SENTINEL,
-                1.0,
-                now_sec,
-                s_raw_now.vote_threshold,
-                s_raw_now.vote_window_sec,
-                2,
-            );
-            if !confirmed {
-                tracing::debug!(
-                    "Camera #{cam_id}: anonim {:.0}px ditahan vote (belum 2/2)",
-                    f.face_size_px
-                );
-                continue;
-            }
             None
         };
 
@@ -1297,11 +1284,11 @@ fn is_plausible_face(
         return Some("too_small");
     }
     let ratio = bw / bh.max(1.0);
-    if !(0.65..=1.40).contains(&ratio) {
+    if !(0.55..=1.55).contains(&ratio) {
         return Some("aspect_ratio");
     }
     let cy = ((bbox[1] + bbox[3]) * 0.5) / (frame_h.max(1) as f32);
-    if !(0.06..=0.92).contains(&cy) {
+    if !(0.04..=0.94).contains(&cy) {
         return Some("position_y");
     }
     if bh > (frame_h as f32) * 0.60 {
