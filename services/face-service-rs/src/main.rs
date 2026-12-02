@@ -32,7 +32,7 @@ mod scrfd;
 mod tracker;
 
 use arcface::{cosine_similarity, match_1_to_n, GalleryEntry, GalleryIndex, MatchOutcome};
-use pipeline::{rank_largest_and_best_faces, AnalyzedFace, FacePipeline};
+use pipeline::{rank_largest_and_best_faces, AnalyzedFace, FacePipeline, GateDropStats};
 use quality::{resolve_adaptive_threshold, QualityConfig};
 use tracker::{BBox, IoUTracker, TrackVoteBuffer};
 
@@ -56,17 +56,13 @@ impl PipelinePool {
         &self,
         rgb: &RgbImage,
         cfg: &QualityConfig,
-    ) -> anyhow::Result<(
-        Vec<AnalyzedFace>,
-        Option<&'static str>,
-        pipeline::GateDropStats,
-    )> {
+    ) -> anyhow::Result<(Vec<AnalyzedFace>, Option<&'static str>, GateDropStats)> {
         let idx = self.next.fetch_add(1, Ordering::Relaxed) % self.sessions.len();
         let mut pipe = Arc::clone(&self.sessions[idx]).lock_owned().await;
         let img_owned = rgb.clone();
         let cfg_owned = cfg.clone();
         tokio::task::spawn_blocking(move || {
-            let mut stats = pipeline::GateDropStats::default();
+            let mut stats = GateDropStats::default();
             let (faces, reason) = pipe.analyze_image(&img_owned, &cfg_owned, &mut stats)?;
             Ok((faces, reason, stats))
         })
