@@ -32,19 +32,22 @@ mod scrfd;
 mod tracker;
 
 use arcface::{cosine_similarity, match_1_to_n, GalleryEntry, GalleryIndex, MatchOutcome};
-use pipeline::{rank_largest_and_best_faces, AnalyzedFace, FacePipeline, GateDropStats};
+use pipeline::{rank_largest_and_best_faces, AnalyzedFace, FacePipeline};
 use quality::{resolve_adaptive_threshold, QualityConfig};
 use tracker::{BBox, IoUTracker, TrackVoteBuffer};
 
 struct PipelinePool {
-    sessions: Vec<Mutex<FacePipeline>>,
+    sessions: Vec<Arc<Mutex<FacePipeline>>>,
     next: AtomicUsize,
 }
 
 impl PipelinePool {
     fn new(pipelines: Vec<FacePipeline>) -> Self {
         Self {
-            sessions: pipelines.into_iter().map(Mutex::new).collect(),
+            sessions: pipelines
+                .into_iter()
+                .map(|p| Arc::new(Mutex::new(p)))
+                .collect(),
             next: AtomicUsize::new(0),
         }
     }
@@ -53,18 +56,30 @@ impl PipelinePool {
         &self,
         rgb: &RgbImage,
         cfg: &QualityConfig,
-    ) -> anyhow::Result<(Vec<AnalyzedFace>, Option<&'static str>, GateDropStats)> {
+    ) -> anyhow::Result<(
+        Vec<AnalyzedFace>,
+        Option<&'static str>,
+        pipeline::GateDropStats,
+    )> {
         let idx = self.next.fetch_add(1, Ordering::Relaxed) % self.sessions.len();
-        let mut pipe = self.sessions[idx].lock().await;
-        let mut stats = GateDropStats::default();
-        let (faces, reason) = pipe.analyze_image(rgb, cfg, &mut stats)?;
-        Ok((faces, reason, stats))
+        let mut pipe = Arc::clone(&self.sessions[idx]).lock_owned().await;
+        let img_owned = rgb.clone();
+        let cfg_owned = cfg.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut stats = pipeline::GateDropStats::default();
+            let (faces, reason) = pipe.analyze_image(&img_owned, &cfg_owned, &mut stats)?;
+            Ok((faces, reason, stats))
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("Pipeline worker join error: {e}"))?
     }
 }
 
 #[derive(Clone)]
 struct AppState {
     pipeline_pool: Arc<PipelinePool>,
+    detector_name: &'static str,
+    landmarker_loaded: bool,
     gallery: Arc<RwLock<Vec<GalleryEntry>>>,
     gallery_index: Arc<GalleryIndex>,
     quality_cfg: Arc<RwLock<QualityConfig>>,
@@ -330,10 +345,8 @@ async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
     let url = state.backend_url.read().await.clone();
     let g_size = state.gallery.read().await.len();
     let cams = state.camera_tasks.lock().await.len();
-    let (has_lmk, detector_name) = {
-        let pipe = state.pipeline_pool.sessions[0].lock().await;
-        (pipe.landmarker.has_landmark_model(), pipe.detector_name)
-    };
+    let has_lmk = state.landmarker_loaded;
+    let detector_name = state.detector_name;
 
     Json(serde_json::json!({
         "ok": true,
@@ -381,18 +394,18 @@ async fn enroll_or_embed(
         cfg.min_confidence = mc.clamp(0.30, 0.99);
     }
 
-    let mut stats = GateDropStats::default();
-    let (faces, reject_reason) = {
-        let mut pipe = state.pipeline_pool.sessions[0].lock().await;
-        pipe.analyze_image(&img, &cfg, &mut stats).map_err(|e| {
+    let (faces, reject_reason, _) = state
+        .pipeline_pool
+        .analyze(&img, &cfg)
+        .await
+        .map_err(|e| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(ErrorBody {
                     detail: format!("Inference error: {e}"),
                 }),
             )
-        })?
-    };
+        })?;
 
     if faces.is_empty() {
         let msg = if let Some(r) = reject_reason {
@@ -430,11 +443,11 @@ async fn compare_faces(
 
     let mut cfg = state.quality_cfg.read().await.clone();
     cfg.min_face_size = cfg.min_face_size.min(120.0);
-    let (faces1, r1, faces2, r2) = {
-        let mut pipe = state.pipeline_pool.sessions[0].lock().await;
-        let mut s1 = GateDropStats::default();
-        let mut s2 = GateDropStats::default();
-        let (f1, rej1) = pipe.analyze_image(&img1, &cfg, &mut s1).map_err(|e| {
+    let (faces1, r1, _) = state
+        .pipeline_pool
+        .analyze(&img1, &cfg)
+        .await
+        .map_err(|e| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(ErrorBody {
@@ -442,7 +455,11 @@ async fn compare_faces(
                 }),
             )
         })?;
-        let (f2, rej2) = pipe.analyze_image(&img2, &cfg, &mut s2).map_err(|e| {
+    let (faces2, r2, _) = state
+        .pipeline_pool
+        .analyze(&img2, &cfg)
+        .await
+        .map_err(|e| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(ErrorBody {
@@ -450,8 +467,6 @@ async fn compare_faces(
                 }),
             )
         })?;
-        (f1, rej1, f2, rej2)
-    };
 
     if faces1.is_empty() || faces2.is_empty() {
         return Err((
@@ -514,8 +529,11 @@ async fn sync_gallery_and_settings(state: &AppState) {
                         })
                         .collect();
                     *state.gallery.write().await = entries.clone();
-                    if let Err(e) = state.gallery_index.rebuild(entries) {
-                        tracing::warn!("Gagal rebuild HNSW GalleryIndex: {e}");
+                    let idx_ref = Arc::clone(&state.gallery_index);
+                    match tokio::task::spawn_blocking(move || idx_ref.rebuild(entries)).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => tracing::warn!("Gagal rebuild HNSW GalleryIndex: {e}"),
+                        Err(e) => tracing::warn!("GalleryIndex rebuild task error: {e}"),
                     }
                 }
                 *state.backend_diag.write().await = (true, None);
@@ -1393,7 +1411,7 @@ async fn main() -> anyhow::Result<()> {
     let pool_size = std::env::var("FACE_PIPELINE_POOL_SIZE")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or_else(|| num_cpus::get_physical().saturating_sub(1).max(1).min(8))
+        .unwrap_or_else(|| num_cpus::get_physical().saturating_sub(1).clamp(1, 4))
         .max(1);
     let mut pipelines = Vec::with_capacity(pool_size);
     for _ in 0..pool_size {
@@ -1407,6 +1425,7 @@ async fn main() -> anyhow::Result<()> {
         )?);
     }
     let detector_name = pipelines[0].detector_name;
+    let landmarker_loaded = pipelines[0].landmarker.has_landmark_model();
     let default_settings = BackendSettings::default();
     let default_quality = QualityConfig::from(&default_settings);
     tracing::info!(
@@ -1419,6 +1438,8 @@ async fn main() -> anyhow::Result<()> {
     let gallery_index = Arc::new(GalleryIndex::new()?);
     let state = AppState {
         pipeline_pool: Arc::new(PipelinePool::new(pipelines)),
+        detector_name,
+        landmarker_loaded,
         gallery: Arc::new(RwLock::new(Vec::new())),
         gallery_index,
         quality_cfg: Arc::new(RwLock::new(default_quality)),

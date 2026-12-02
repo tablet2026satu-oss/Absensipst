@@ -15,18 +15,29 @@ use absensi_backend_rs::{
 use rand::Rng;
 use serde_json::{json, Value};
 
-async fn sync_face_service_runtime(state: &AppState) {
+async fn sync_face_service_runtime(state: &AppState, consecutive_failures: &mut u8) -> bool {
     let Ok((enrolled_count, active_rtsp_count)) = state.db.count_enrolled_and_active_cameras() else {
-        return;
+        return state.face_runtime.snapshot().python_active;
     };
-    let Some(py_health) = call_face_service_get(state, "/health", 3).await else {
-        state.face_runtime.set_python_online(false, false);
-        return;
+    let Some(py_health) = call_face_service_get(state, "/health", 4).await else {
+        *consecutive_failures = consecutive_failures.saturating_add(1);
+        let was_online = state.face_runtime.snapshot().python_active;
+        if !was_online || *consecutive_failures >= 2 {
+            state.face_runtime.set_python_online(false, false);
+            return false;
+        }
+        return true;
     };
     if !py_health.get("ok").and_then(Value::as_bool).unwrap_or(false) {
-        state.face_runtime.set_python_online(false, false);
-        return;
+        *consecutive_failures = consecutive_failures.saturating_add(1);
+        let was_online = state.face_runtime.snapshot().python_active;
+        if !was_online || *consecutive_failures >= 2 {
+            state.face_runtime.set_python_online(false, false);
+            return false;
+        }
+        return true;
     }
+    *consecutive_failures = 0;
 
     state.face_runtime.set_python_online(true, true);
     let web_backend_url = py_health
@@ -80,6 +91,7 @@ async fn sync_face_service_runtime(state: &AppState) {
                 .set_diagnostics(next_url, next_err, Some(true));
         }
     }
+    true
 }
 
 #[tokio::main]
@@ -126,11 +138,12 @@ async fn main() {
 
     let face_state = state.clone();
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(6)).await;
-        let mut interval = tokio::time::interval(Duration::from_secs(30));
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let mut consecutive_failures: u8 = 0;
         loop {
-            interval.tick().await;
-            sync_face_service_runtime(&face_state).await;
+            let online = sync_face_service_runtime(&face_state, &mut consecutive_failures).await;
+            let delay_secs = if online { 10 } else { 2 };
+            tokio::time::sleep(Duration::from_secs(delay_secs)).await;
         }
     });
 

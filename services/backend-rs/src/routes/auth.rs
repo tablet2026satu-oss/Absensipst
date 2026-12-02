@@ -172,7 +172,7 @@ async fn health(State(state): State<AppState>) -> Response {
     };
 
     let (face_health, wa_gateway) = tokio::join!(
-        call_face_service_get(&state, "/health", 1),
+        call_face_service_get(&state, "/health", 3),
         get_wa_gateway_health(&state),
     );
     let runtime_snap = state.face_runtime.snapshot();

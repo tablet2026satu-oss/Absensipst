@@ -1384,7 +1384,24 @@ async fn worker_status(State(state): State<AppState>, headers: HeaderMap) -> Res
     if let Err(resp) = require_auth(&state, &headers, None) {
         return resp;
     }
-    let runtime = state.face_runtime.snapshot();
+    let mut runtime = state.face_runtime.snapshot();
+    if !runtime.python_active {
+        if let Some(py_health) = call_face_service_get(&state, "/health", 2).await {
+            if py_health.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+                state.face_runtime.set_python_online(true, true);
+                let web_url = py_health
+                    .get("web_backend_url")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let err_str = py_health
+                    .get("backend_error")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                state.face_runtime.set_diagnostics(web_url, err_str, Some(true));
+                runtime = state.face_runtime.snapshot();
+            }
+        }
+    }
     match state.db.get_worker_status_json(
         &state.config.data_dir,
         &state.config.sqlite_file,
