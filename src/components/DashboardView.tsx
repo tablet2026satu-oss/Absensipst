@@ -1,6 +1,12 @@
 import React, { useState } from 'react';
 import { Activity, AlertTriangle, BarChart3, CheckCheck, ExternalLink, HardDrive, RefreshCw, ShieldCheck, Trash2 } from 'lucide-react';
-import { describeCaptureResolutionMode, getJakartaNowParts, summarizeEmbeddingDimensions } from '../lib/attendanceEngine';
+import {
+  describeCaptureResolutionMode,
+  formatDetectorRuntimeLabel,
+  formatEffectiveFpsLabel,
+  getJakartaNowParts,
+  summarizeEmbeddingDimensions,
+} from '../lib/attendanceEngine';
 import { buildDailyAttendanceTrend } from '../lib/attendanceTrend';
 import { TOTAL_STORAGE_LIMIT_BYTES, computeStorageBudgetStatus } from '../lib/storageBudget';
 import type { AppDatabase, StorageBreakdown, WorkerStatusResponse } from '../types';
@@ -13,7 +19,7 @@ interface DashboardViewProps {
   onActivateProduction?: () => Promise<void>;
   onMigrateEmbeddings?: () => Promise<void>;
   onOpenPanggil: (cameraId: number) => void;
-  onNavigateTab: (tab: 'clusters' | 'reviews' | 'cameras' | 'whatsapp' | 'settings') => void;
+  onNavigateTab: (tab: 'clusters' | 'reviews' | 'cameras' | 'rejection-logs' | 'whatsapp' | 'settings') => void;
 }
 
 export const DashboardView: React.FC<DashboardViewProps> = ({
@@ -254,13 +260,22 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               </p>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={() => onNavigateTab('settings')}
-            className="px-3 py-1.5 text-xs font-semibold text-red-800 bg-white border border-red-300 hover:bg-red-100 rounded-md whitespace-nowrap"
-          >
-            Periksa Threshold AI
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => onNavigateTab('rejection-logs')}
+              className="px-3 py-1.5 text-xs font-semibold text-red-900 bg-red-100 border border-red-300 hover:bg-red-200 rounded-md whitespace-nowrap"
+            >
+              Lihat Log Penolakan
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigateTab('settings')}
+              className="px-3 py-1.5 text-xs font-semibold text-red-800 bg-white border border-red-300 hover:bg-red-100 rounded-md whitespace-nowrap"
+            >
+              Periksa Threshold AI
+            </button>
+          </div>
         </section>
       ))}
 
@@ -540,6 +555,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               Engine: <strong className="text-slate-900">{workerStatus?.engine ?? 'MEMUAT...'}</strong> ({expectedDims}-D)
             </span>
             <span className="text-slate-600">
+              Detektor:{' '}
+              <strong className="text-slate-900">
+                {formatDetectorRuntimeLabel(workerStatus?.detector_name, workerStatus?.detector_runtime)}
+              </strong>
+            </span>
+            <span className="text-slate-600">
               Capture: <strong className="text-slate-900">{describeCaptureResolutionMode(workerStatus?.capture_max_width ?? db.settings.capture_max_width ?? 1920)}</strong> · Min–Max Wajah:{' '}
               <strong className="text-slate-900 tabular-nums">
                 {db.settings.min_face_size}
@@ -604,7 +625,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 <tr className="border-b border-slate-200 text-slate-500">
                   <th className="py-2 pr-3 font-medium">Kamera RTSP</th>
                   <th className="py-2 px-3 font-medium">Stream</th>
-                  <th className="py-2 px-3 font-medium text-right">FPS</th>
+                  <th className="py-2 px-3 font-medium text-right">FPS Efektif / Target</th>
                   <th className="py-2 px-3 font-medium text-right">Frame</th>
                   <th className="py-2 px-3 font-medium text-right">Lolos / Ditolak</th>
                   <th className="py-2 px-3 font-medium text-right">Watchdog</th>
@@ -628,7 +649,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                           {wc.connected ? 'LIVE' : wc.aktif ? 'RETRY / OFFLINE' : 'NONAKTIF'}
                         </span>
                       </td>
-                      <td className="py-2 px-3 text-right font-mono tabular-nums">{wc.fps.toFixed(1)}</td>
+                      <td className="py-2 px-3 text-right font-mono tabular-nums">
+                        {formatEffectiveFpsLabel(wc.fps, wc.target_fps)}
+                      </td>
                       <td className="py-2 px-3 text-right font-mono tabular-nums">{wc.frames_decoded}</td>
                       <td className="py-2 px-3 text-right font-mono tabular-nums">
                         <strong className="text-slate-900">{wc.faces_detected_total}</strong>
@@ -655,12 +678,21 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
         {(workerStatus?.detection_stats?.length ?? 0) > 0 && (
           <div className="pt-3 border-t border-slate-100 space-y-2">
-            <div className="flex items-center justify-between text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
               <h3 className="font-semibold text-slate-800">Statistik Quality Gate Pre-Embedding (Per 5 Menit)</h3>
-              <span className="text-[11px] text-slate-500">
-                Blur Min: <strong className="font-mono">{db.settings.blur_threshold ?? 85}</strong> · Yaw/Pitch:{' '}
-                <strong className="font-mono">{db.settings.max_yaw_deg ?? 25}°/{db.settings.max_pitch_deg ?? 20}°</strong>
-              </span>
+              <div className="flex items-center gap-3">
+                <span className="text-[11px] text-slate-500">
+                  Blur Min: <strong className="font-mono">{db.settings.blur_threshold ?? 85}</strong> · Yaw/Pitch:{' '}
+                  <strong className="font-mono">{db.settings.max_yaw_deg ?? 25}°/{db.settings.max_pitch_deg ?? 20}°</strong>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onNavigateTab('rejection-logs')}
+                  className="text-xs font-medium text-blue-700 hover:underline whitespace-nowrap"
+                >
+                  Buka Log Penolakan →
+                </button>
+              </div>
             </div>
             <div tabIndex={0} role="region" aria-label="Statistik Quality Gate per Kamera" className="table-wrapper">
               <table className="w-full text-left text-xs">

@@ -20,6 +20,7 @@ use crate::{
         apply_env_settings_overrides, encode_embedding_blob, merge_and_normalize_settings,
         read_jurusans_conn, read_kelas_conn, read_student_by_id_tx, DbOpError, DbPool,
     },
+    db_face::{insert_face_rejection_logs_tx, FaceRejectionLogInput},
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -532,6 +533,31 @@ impl DbPool {
             let settings = load_settings_tx(&tx)?;
             let threshold_conf = settings["threshold_confidence"].as_f64().unwrap_or(0.58);
             if confidence < threshold_conf {
+                let _ = insert_face_rejection_logs_tx(
+                    &tx,
+                    &[FaceRejectionLogInput {
+                        created_at: Some(now.date_time_str.clone()),
+                        camera_id,
+                        camera_name: None,
+                        stage: "DETECTION".to_string(),
+                        pass_mode: "BACKEND".to_string(),
+                        reason_code: "low_confidence".to_string(),
+                        reason_label: "Confidence Deteksi Terlalu Rendah".to_string(),
+                        measured_value: confidence,
+                        threshold_value: threshold_conf,
+                        operator: "<".to_string(),
+                        unit: "score".to_string(),
+                        metrics: json!({
+                            "confidence": (confidence * 1000.0).round() / 1000.0,
+                            "face_h_px": face_size_px,
+                        }),
+                        detail_text: format!(
+                            "Confidence {confidence:.3} < threshold {threshold_conf:.3} pada simulasi/event."
+                        ),
+                    }],
+                    &now.date_time_str,
+                );
+                tx.commit()?;
                 return Ok(SimulateOutcome::Ignored {
                     reason: format!(
                         "Detection confidence {confidence} < {threshold_conf} (diabaikan total)."
@@ -553,6 +579,32 @@ impl DbPool {
             let min_q = settings["min_snapshot_quality"].as_f64().unwrap_or(0.75);
             let (passed, threshold_q) = passes_snapshot_quality_threshold(q_score, min_q);
             if !passed {
+                let _ = insert_face_rejection_logs_tx(
+                    &tx,
+                    &[FaceRejectionLogInput {
+                        created_at: Some(now.date_time_str.clone()),
+                        camera_id,
+                        camera_name: None,
+                        stage: "SNAPSHOT_GATE".to_string(),
+                        pass_mode: "BACKEND".to_string(),
+                        reason_code: "snapshot_quality_too_low".to_string(),
+                        reason_label: "Skor Kualitas Snapshot di Bawah Ambang".to_string(),
+                        measured_value: q_score,
+                        threshold_value: threshold_q,
+                        operator: "<".to_string(),
+                        unit: "score".to_string(),
+                        metrics: json!({
+                            "quality": (q_score * 1000.0).round() / 1000.0,
+                            "confidence": (confidence * 1000.0).round() / 1000.0,
+                            "face_h_px": face_size_px,
+                        }),
+                        detail_text: format!(
+                            "Quality score {q_score:.3} < ambang {threshold_q:.3} (face_size={face_size_px:.0}px)."
+                        ),
+                    }],
+                    &now.date_time_str,
+                );
+                tx.commit()?;
                 return Ok(SimulateOutcome::Ignored {
                     reason: format!(
                         "Kualitas wajah {:.1}% < minimal {}% (hanya mengambil gambar >= {}%).",

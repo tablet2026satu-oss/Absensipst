@@ -238,6 +238,18 @@ impl IoUTracker {
             .unwrap_or(true)
     }
 
+    pub fn is_in_student_cooldown(
+        &self,
+        tid: u64,
+        now_sec: f64,
+        student_cooldown_sec: f64,
+    ) -> bool {
+        self.tracks
+            .get(&tid)
+            .map(|tr| (now_sec - tr.last_dispatched_student_sec) < student_cooldown_sec)
+            .unwrap_or(false)
+    }
+
     pub fn mark_dispatched_kind(&mut self, tid: u64, now_sec: f64, is_student: bool) {
         if let Some(tr) = self.tracks.get_mut(&tid) {
             if is_student {
@@ -277,6 +289,13 @@ impl TrackVoteBuffer {
 
     pub fn remove_track(&mut self, track_id: u64) {
         self.buffer.remove(&track_id);
+    }
+
+    pub fn peek_unconfirmed_vote(&self, track_id: u64) -> Option<(i64, usize)> {
+        let list = self.buffer.get(&track_id)?;
+        let last = list.last()?;
+        let count = list.iter().filter(|e| e.student_id == last.student_id).count();
+        Some((last.student_id, count))
     }
 
     /// Catat suara pengenalan untuk tracklet; min_votes (default 2) HARUS berasal dari `frame_id` berbeda
@@ -508,5 +527,15 @@ mod tests {
         assert!(!tr.can_dispatch_kind(1, 3.0, false, 11.0, 2.5));
         assert!(tr.can_dispatch_kind(1, 4.6, false, 11.0, 2.5));
         assert!(tr.can_dispatch_kind(1, 3.0, true, 11.0, 2.5));
+
+        assert!(!tr.is_in_student_cooldown(1, 3.0, 11.0));
+        tr.mark_dispatched_kind(1, 3.0, true);
+        assert!(tr.is_in_student_cooldown(1, 8.0, 11.0));
+        assert!(!tr.is_in_student_cooldown(1, 14.5, 11.0));
+
+        // Short decoupled track TTL (1.0s) expires exited tracks promptly
+        let (active_after, exited_after) = tr.predict_and_expire(3.0, Some(1.0));
+        assert!(active_after.is_empty());
+        assert_eq!(exited_after, vec![1]);
     }
 }

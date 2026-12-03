@@ -722,8 +722,8 @@ pub fn reconcile_split_clusters(
     auto_assign_strong_student_matches: bool,
     now_str: &str,
 ) -> ReconcileClustersResult {
-    let merge_threshold = (threshold_clustering - 0.06).clamp(0.58, 0.82);
-    let student_assign_threshold = threshold_recognition.max(0.72);
+    let merge_threshold = (threshold_clustering - 0.05).clamp(0.54, 0.80);
+    let student_assign_threshold = (threshold_recognition + 0.04).clamp(0.62, 0.85);
     let margin_min = match_margin_min.max(0.06);
 
     let mut removed_paths: Vec<String> = Vec::new();
@@ -1043,5 +1043,42 @@ mod tests {
         assert_eq!(res.surviving_clusters[0].id, 1);
         assert_eq!(res.surviving_clusters[0].hit_count, 5);
         assert_eq!(res.surviving_clusters[0].status, "READY");
+    }
+
+    #[test]
+    fn test_reconcile_respects_v4_060_threshold_without_overtight_floor() {
+        let mut stu_vec = vec![0.0_f32; 512];
+        stu_vec[0] = 1.0;
+        let mut cluster_vec = vec![0.0_f32; 512];
+        // Cosine ~ 0.66: passes v4 (0.60 + 0.04 = 0.64), would have been blocked by legacy 0.72 floor
+        cluster_vec[0] = 0.66;
+        cluster_vec[1] = (1.0_f32 - 0.66_f32 * 0.66_f32).sqrt();
+
+        let c = mk_cluster(10, cluster_vec, 4, 0.84);
+        let students = vec![ReconcileStudentEntry {
+            id: 7,
+            status: "AKTIF".into(),
+            embedding: Some(stu_vec),
+            embedding_quality_score: 0.90,
+            embedding_updated_at: None,
+            foto_ref: Some("/data/snapshots/stu7.jpg".into()),
+        }];
+
+        let res = reconcile_split_clusters(
+            &[c],
+            &students,
+            0.60,
+            0.60,
+            0.09,
+            5,
+            2,
+            512,
+            true,
+            "2026-12-01 00:02:00",
+        );
+
+        assert_eq!(res.auto_assigned_to_students, 1);
+        assert_eq!(res.auto_assigned_cluster_ids, vec![10]);
+        assert!(res.surviving_clusters.is_empty());
     }
 }

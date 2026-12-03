@@ -447,6 +447,26 @@ pub(crate) fn init_sqlite_connection(sqlite_path: &Path) -> Result<Connection> {
               created_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_det_stats_cam ON detection_stats(camera_id, id DESC);
+
+            CREATE TABLE IF NOT EXISTS face_rejection_logs (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              created_at TEXT NOT NULL,
+              camera_id INTEGER NOT NULL DEFAULT 0,
+              camera_name TEXT NOT NULL DEFAULT '',
+              stage TEXT NOT NULL,
+              pass_mode TEXT NOT NULL DEFAULT 'ROI_320',
+              reason_code TEXT NOT NULL,
+              reason_label TEXT NOT NULL,
+              measured_value REAL NOT NULL DEFAULT 0,
+              threshold_value REAL NOT NULL DEFAULT 0,
+              operator TEXT NOT NULL DEFAULT '<',
+              unit TEXT NOT NULL DEFAULT '',
+              metrics_json TEXT NOT NULL DEFAULT '{}',
+              detail_text TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_face_rej_stage ON face_rejection_logs(stage, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_face_rej_reason ON face_rejection_logs(reason_code, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_face_rej_cam ON face_rejection_logs(camera_id, id DESC);
             "#,
         )?;
 

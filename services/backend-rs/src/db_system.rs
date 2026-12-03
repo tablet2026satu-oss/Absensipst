@@ -167,6 +167,7 @@ impl DbPool {
                     DELETE FROM wa_queue;
                     DELETE FROM notifications;
                     DELETE FROM guest_access_logs;
+                    DELETE FROM face_rejection_logs;
                     "#,
                 )?;
 

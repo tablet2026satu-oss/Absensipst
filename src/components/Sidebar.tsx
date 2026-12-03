@@ -15,6 +15,7 @@ import {
   ShieldCheck,
   LogOut,
   Rocket,
+  AlertOctagon,
 } from 'lucide-react';
 import type { User } from '../types';
 
@@ -27,6 +28,7 @@ export type NavTab =
   | 'clusters'
   | 'reviews'
   | 'cameras'
+  | 'rejection-logs'
   | 'schedules'
   | 'whatsapp'
   | 'settings';
@@ -78,6 +80,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     { id: 'clusters', label: 'Penamaan Anonim', icon: <UserCheck className="w-4 h-4" />, count: readyClustersCount, roles: ['ADMIN', 'BK'] },
     { id: 'reviews', label: 'Face Update Review', icon: <ScanFace className="w-4 h-4" />, count: pendingReviewsCount, roles: ['ADMIN', 'BK'] },
     { id: 'cameras', label: 'Gerbang & Kamera', icon: <Camera className="w-4 h-4" />, roles: ['ADMIN'] },
+    { id: 'rejection-logs', label: 'Log Penolakan Wajah', icon: <AlertOctagon className="w-4 h-4" />, roles: ['ADMIN', 'BK'] },
     { id: 'schedules', label: 'Jadwal & Exception', icon: <CalendarClock className="w-4 h-4" />, roles: ['ADMIN', 'BK'] },
     { id: 'whatsapp', label: 'WhatsApp Gateway', icon: <MessageSquare className="w-4 h-4" />, roles: ['ADMIN', 'BK'] },
     { id: 'settings', label: 'Pengaturan & User', icon: <Settings className="w-4 h-4" />, count: unreadNotificationsCount, roles: ['ADMIN'] },

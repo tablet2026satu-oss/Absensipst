@@ -77,7 +77,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     BLAZEFACE_FULL_RANGE=0 \
     PIPER_BIN=/usr/local/piper/piper \
     PIPER_MODEL=/app/models/piper/id_ID-news_tts-medium.onnx \
-    LD_LIBRARY_PATH=/app/bin
+    LD_LIBRARY_PATH=/app/bin:/usr/lib/x86_64-linux-gnu:/opt/intel/openvino/runtime/lib/intel64
 
 WORKDIR /app
 
@@ -96,6 +96,7 @@ RUN ARCH="$(uname -m)"; \
         > /etc/apt/sources.list.d/intel-openvino-2024.list \
       && apt-get update \
       && apt-get install -y --no-install-recommends openvino-libraries-dev \
+      && ldconfig \
       && rm -rf /var/lib/apt/lists/*) || echo "WARN: OpenVINO runtime tidak terpasang, menggunakan ONNXRuntime fallback"; \
     fi
 

@@ -12,6 +12,8 @@ import {
 import {
   computeCalibratedMinFacePx,
   describeCaptureResolutionMode,
+  formatDetectorRuntimeLabel,
+  formatEffectiveFpsLabel,
   formatManualResolution,
   maskRtspCredentials,
   normalizeCaptureMaxWidth,
@@ -943,9 +945,10 @@ export const CamerasGatesView: React.FC<CamerasGatesViewProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-sm font-semibold text-slate-900">Daftar Kamera Aktif &amp; Kalibrasi Per Kamera</h2>
           {workerStatus && (
-            <div className="inline-flex items-center gap-2 text-xs font-mono text-slate-600">
+            <div className="inline-flex flex-wrap items-center gap-2 text-xs font-mono text-slate-600">
               <Activity className="w-3.5 h-3.5 text-emerald-700" />
               <span>Engine: <strong className="text-slate-900">{workerStatus.engine}</strong></span>
+              <span>· Detektor: <strong className="text-slate-900">{formatDetectorRuntimeLabel(workerStatus.detector_name, workerStatus.detector_runtime)}</strong></span>
               <span>· Worker Aktif: <strong className="text-slate-900">{workerStatus.active_workers}</strong></span>
             </div>
           )}
@@ -1001,7 +1004,7 @@ export const CamerasGatesView: React.FC<CamerasGatesViewProps> = ({
                       <span className={`font-semibold ${c.status === 'ONLINE' ? 'text-emerald-700' : 'text-red-700'}`}>{c.status}</span>
                       {stat && (
                         <div className="text-[11px] font-mono text-slate-600 tabular-nums">
-                          Frame: <strong>{stat.frames_decoded}</strong> · Wajah: <strong>{stat.faces_detected_total}</strong>
+                          FPS: <strong>{formatEffectiveFpsLabel(stat.fps, stat.target_fps ?? c.fps)}</strong> · Frame: <strong>{stat.frames_decoded}</strong> · Wajah: <strong>{stat.faces_detected_total}</strong>
                           {stat.last_frame_at ? ` · Last ${stat.last_frame_at.slice(11, 19)}` : ''}
                         </div>
                       )}

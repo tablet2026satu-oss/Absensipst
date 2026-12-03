@@ -1,5 +1,6 @@
 use std::{
     process::Stdio,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -206,7 +207,7 @@ pub async fn run_retina_h264_session(
     fps: u32,
     capture_max_width: u32,
     stop_rx: &mut tokio::sync::watch::Receiver<bool>,
-    frame_tx: tokio::sync::mpsc::Sender<RgbImage>,
+    frame_tx: tokio::sync::mpsc::Sender<Arc<RgbImage>>,
 ) -> RetinaOutcome {
     if *stop_rx.borrow() {
         return RetinaOutcome::Stopped;
@@ -404,7 +405,7 @@ pub async fn run_retina_h264_session(
                         if let Some(rgb) = maybe_rgb {
                             last_emit = Some(now);
                             if let Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) =
-                                frame_tx.try_send(rgb)
+                                frame_tx.try_send(Arc::new(rgb))
                             {
                                 return RetinaOutcome::Stopped;
                             }
@@ -437,7 +438,7 @@ pub async fn run_ffmpeg_rtsp_session(
     fps: u32,
     capture_max_width: u32,
     stop_rx: &mut tokio::sync::watch::Receiver<bool>,
-    frame_tx: tokio::sync::mpsc::Sender<RgbImage>,
+    frame_tx: tokio::sync::mpsc::Sender<Arc<RgbImage>>,
 ) -> RetinaOutcome {
     if *stop_rx.borrow() {
         return RetinaOutcome::Stopped;
@@ -558,7 +559,7 @@ pub async fn run_ffmpeg_rtsp_session(
                                 .await;
                                 if let Ok(Some(rgb)) = rgb_res {
                                     if let Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) =
-                                        frame_tx.try_send(rgb)
+                                        frame_tx.try_send(Arc::new(rgb))
                                     {
                                         let _ = child.kill().await;
                                         let _ = child.wait().await;

@@ -23,12 +23,58 @@ pub struct RoiRect {
     pub h: u32,
 }
 
+use std::sync::OnceLock;
+
+fn scrfd_norm_lut() -> &'static [f32; 256] {
+    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut arr = [0.0_f32; 256];
+        for (i, slot) in arr.iter_mut().enumerate() {
+            *slot = (i as f32 - 127.5) / 128.0;
+        }
+        arr
+    })
+}
+
+pub fn fill_scrfd_letterbox_input(resized: &RgbImage, sz: u32) -> Array4<f32> {
+    let sz_u = sz as usize;
+    let plane = sz_u * sz_u;
+    let pad_val = -127.5_f32 / 128.0_f32;
+    let mut input = Array4::<f32>::from_elem((1, 3, sz_u, sz_u), pad_val);
+    let lut = scrfd_norm_lut();
+    let copy_w = (resized.width() as usize).min(sz_u);
+    let copy_h = (resized.height() as usize).min(sz_u);
+    let src_stride = (resized.width() as usize) * 3;
+    let src_raw = resized.as_raw();
+
+    if let Some(dst_all) = input.as_slice_mut() {
+        let (r_plane, gb_planes) = dst_all.split_at_mut(plane);
+        let (g_plane, b_plane) = gb_planes.split_at_mut(plane);
+        for y in 0..copy_h {
+            let src_row = &src_raw[y * src_stride..y * src_stride + copy_w * 3];
+            let dst_off = y * sz_u;
+            let r_row = &mut r_plane[dst_off..dst_off + copy_w];
+            let g_row = &mut g_plane[dst_off..dst_off + copy_w];
+            let b_row = &mut b_plane[dst_off..dst_off + copy_w];
+            for (x, rgb) in src_row.chunks_exact(3).enumerate() {
+                r_row[x] = lut[rgb[0] as usize];
+                g_row[x] = lut[rgb[1] as usize];
+                b_row[x] = lut[rgb[2] as usize];
+            }
+        }
+    }
+    input
+}
+
 pub struct ScrfdDetector {
     session: Session,
     ov_req: Option<InferRequest>,
     pub backend_name: &'static str,
     full_input_size: u32,
     roi_input_size: u32,
+    ov_roi_supported: bool,
+    roi_size_supported: bool,
+    ov_warned_err: bool,
 }
 
 impl ScrfdDetector {
@@ -84,6 +130,9 @@ impl ScrfdDetector {
             backend_name,
             full_input_size,
             roi_input_size,
+            ov_roi_supported: true,
+            roi_size_supported: true,
+            ov_warned_err: false,
         })
     }
 
@@ -97,7 +146,7 @@ impl ScrfdDetector {
         self.detect_single_with_size(img, self.full_input_size, min_conf, false)
     }
 
-    /// Pass selektif ROI per tracklet (`±300x400 px`, `det_size=320`, fallback otomatis `640` jika model statis).
+    /// Pass selektif ROI per tracklet (`±300x400 px`, `det_size=320`, fallback otomatis `640` bila model statis).
     /// Koordinat bbox dan 5 keypoint diproyeksikan kembali ke ruang frame asal dengan `from_roi = true`.
     pub fn detect_roi(
         &mut self,
@@ -117,10 +166,21 @@ impl ScrfdDetector {
         }
 
         let cropped = image::imageops::crop_imm(img, max_x, max_y, cw, ch).to_image();
-        let mut dets = match self.detect_single_with_size(&cropped, self.roi_input_size, min_conf, true) {
+        let target_roi_sz = if self.roi_size_supported {
+            self.roi_input_size
+        } else {
+            self.full_input_size
+        };
+
+        let mut dets = match self.detect_single_with_size(&cropped, target_roi_sz, min_conf, true) {
             Ok(d) => d,
-            Err(_) if self.roi_input_size != self.full_input_size => {
-                // Beberapa varian det_10g.onnx memiliki shape statis [1,3,640,640]
+            Err(e) if target_roi_sz != self.full_input_size => {
+                tracing::warn!(
+                    "SCRFD ROI det_size={} tidak didukung model ({e}); beralih permanen ke det_size={}",
+                    target_roi_sz,
+                    self.full_input_size
+                );
+                self.roi_size_supported = false;
                 self.detect_single_with_size(&cropped, self.full_input_size, min_conf, true)?
             }
             Err(e) => return Err(e),
@@ -159,28 +219,44 @@ impl ScrfdDetector {
         let (new_w, new_h, det_scale) = compute_letterbox_params(img.width(), img.height(), sz);
 
         let resized = image::imageops::resize(img, new_w, new_h, FilterType::Triangle);
-
-        // Kanvas sz x sz RGB letterbox (aspek rasio tetap, tidak stretch), pad = -127.5 / 128.0
-        let pad_val = -127.5_f32 / 128.0_f32;
-        let mut input = Array4::<f32>::from_elem((1, 3, sz as usize, sz as usize), pad_val);
-        for y in 0..new_h {
-            for x in 0..new_w {
-                let p = resized.get_pixel(x, y).0;
-                input[[0, 0, y as usize, x as usize]] = (p[0] as f32 - 127.5) / 128.0;
-                input[[0, 1, y as usize, x as usize]] = (p[1] as f32 - 127.5) / 128.0;
-                input[[0, 2, y as usize, x as usize]] = (p[2] as f32 - 127.5) / 128.0;
-            }
-        }
+        let input = fill_scrfd_letterbox_input(&resized, sz);
 
         let raw_outputs = self.infer_raw(&input, sz)?;
         decode_scrfd_outputs(&raw_outputs, sz, orig_w, orig_h, det_scale, min_conf, from_roi)
     }
 
     fn infer_raw(&mut self, input: &Array4<f32>, sz: u32) -> Result<Vec<Vec<f32>>> {
-        if let Some(req) = &mut self.ov_req {
-            if let Ok(ov_outs) = infer_openvino(req, input, sz) {
-                if ov_outs.len() >= 6 {
-                    return Ok(ov_outs);
+        let allow_ov = sz == self.full_input_size || self.ov_roi_supported;
+        if allow_ov {
+            if let Some(req) = &mut self.ov_req {
+                match infer_openvino(req, input, sz) {
+                    Ok(ov_outs) if ov_outs.len() >= 6 => return Ok(ov_outs),
+                    Ok(ov_outs) => {
+                        if !self.ov_warned_err {
+                            tracing::warn!(
+                                "OpenVINO SCRFD output tensor tidak lengkap ({} < 6) pada sz={}; fallback ke ONNXRuntime.",
+                                ov_outs.len(),
+                                sz
+                            );
+                            self.ov_warned_err = true;
+                        }
+                    }
+                    Err(e) => {
+                        if sz != self.full_input_size {
+                            tracing::warn!(
+                                "OpenVINO SCRFD ROI sz={} gagal ({e}); menonaktifkan OpenVINO untuk ROI sz={}.",
+                                sz,
+                                sz
+                            );
+                            self.ov_roi_supported = false;
+                        } else if !self.ov_warned_err {
+                            tracing::warn!(
+                                "OpenVINO SCRFD sz={} gagal ({e}); fallback ke ONNXRuntime CPU.",
+                                sz
+                            );
+                            self.ov_warned_err = true;
+                        }
+                    }
                 }
             }
         }
@@ -501,5 +577,19 @@ mod tests {
                 .unwrap();
         assert!(roi_br.x + roi_br.w <= 1920);
         assert!(roi_br.y + roi_br.h <= 1080);
+    }
+
+    #[test]
+    fn test_fill_scrfd_letterbox_input_matches_exact_formula() {
+        let mut img = RgbImage::new(4, 2);
+        img.put_pixel(0, 0, image::Rgb([0, 128, 255]));
+        img.put_pixel(3, 1, image::Rgb([127, 64, 192]));
+        let tensor = fill_scrfd_letterbox_input(&img, 8);
+        assert!((tensor[[0, 0, 0, 0]] - (-127.5 / 128.0)).abs() < 1e-5);
+        assert!((tensor[[0, 1, 0, 0]] - ((128.0 - 127.5) / 128.0)).abs() < 1e-5);
+        assert!((tensor[[0, 2, 0, 0]] - ((255.0 - 127.5) / 128.0)).abs() < 1e-5);
+        assert!((tensor[[0, 0, 1, 3]] - ((127.0 - 127.5) / 128.0)).abs() < 1e-5);
+        // Padded region keeps exact pad value
+        assert!((tensor[[0, 0, 5, 5]] - (-127.5 / 128.0)).abs() < 1e-5);
     }
 }

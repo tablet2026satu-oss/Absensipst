@@ -222,6 +222,78 @@ test('reconcileSplitClusters auto-links strong cluster match to enrolled student
   assert.ok(res.removedSnapshotPaths.includes('/data/snapshots/c99.jpg'));
 });
 
+test('reconcileSplitClusters honors v4 0.60 clustering & recognition thresholds without legacy 0.72 floor', () => {
+  // Angle ~0.88 rad -> cos(0.88) ~= 0.637 (above 0.60+0.04? cos(0.85) ~= 0.660)
+  const stuVec = makeUnitVec(0.0);
+  const otherStuVec = makeUnitVec(2.1);
+  const candidateStuCluster = makeUnitVec(0.85); // cos(0.85) = 0.660 (>= 0.64, < 0.72)
+
+  const students: Student[] = [
+    {
+      id: 21,
+      nis: '201',
+      nisn: '2001',
+      nama: 'Andi',
+      nickname: 'Andi',
+      kelas_id: 1,
+      tanggal_lahir: '2008-03-03',
+      status: 'AKTIF',
+      embedding: stuVec,
+      embedding_quality_score: 0.9,
+      embedding_updated_at: '2026-11-25 07:00:00',
+      foto_ref: '/data/snapshots/stu_21.jpg',
+      wa_ortu: '628333',
+      created_at: '2026-11-01',
+    },
+    {
+      id: 22,
+      nis: '202',
+      nisn: '2002',
+      nama: 'Dina',
+      nickname: 'Dina',
+      kelas_id: 1,
+      tanggal_lahir: '2008-04-04',
+      status: 'AKTIF',
+      embedding: otherStuVec,
+      embedding_quality_score: 0.9,
+      embedding_updated_at: '2026-11-25 07:00:00',
+      foto_ref: '/data/snapshots/stu_22.jpg',
+      wa_ortu: '628444',
+      created_at: '2026-11-01',
+    },
+  ];
+
+  const clusterV4: AnonymousCluster = {
+    id: 105,
+    centroid: candidateStuCluster,
+    hit_count: 5,
+    distinct_days: 1,
+    first_seen: '2026-11-26 06:40:00',
+    last_seen: '2026-11-26 06:45:00',
+    best_snapshot_path: '/data/snapshots/c105.jpg',
+    best_quality_score: 0.85,
+    best_embedding: candidateStuCluster,
+    status: 'PENDING',
+    named_student_id: null,
+    last_camera_id: 1,
+  };
+
+  const res = reconcileSplitClusters({
+    clusters: [clusterV4],
+    students,
+    settings: {
+      threshold_clustering: 0.6,
+      threshold_recognition: 0.6,
+      match_margin_min: 0.09,
+      cluster_ready_hits: 5,
+      cluster_ready_days: 2,
+    },
+  });
+
+  assert.equal(res.autoAssignedToStudents, 1);
+  assert.equal(res.clusters.length, 0);
+});
+
 test('buildHadirRoster returns only attended students for that day grouped by class and strips sensitive PII', () => {
   const mockDb = {
     jurusans: [

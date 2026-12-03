@@ -141,12 +141,15 @@ export function reconcileSplitClusters(params: {
 }): ReconcileClustersResult {
   const expectedDims = params.expectedDims ?? EXPECTED_ARCFACE_DIMS;
   const readyHits = Math.max(1, params.settings.cluster_ready_hits ?? 5);
-  const readyDays = Math.max(1, params.settings.cluster_ready_days ?? 1);
-  // Sedikit lebih longgar (-0.06 dari threshold_clustering, min 0.58) karena memakai centroid hasil re-embed bersih
-  const rawClusterMerge = (params.settings.threshold_clustering ?? 0.7) - 0.06;
-  const mergeThreshold = Math.max(0.58, Math.min(0.82, rawClusterMerge));
-  const studentAssignThreshold = Math.max(0.72, params.settings.threshold_recognition ?? 0.7);
-  const marginMin = Math.max(0.06, params.settings.match_margin_min ?? 0.08);
+  const readyDays = Math.max(1, params.settings.cluster_ready_days ?? 2);
+  // Sedikit lebih longgar (-0.05 dari threshold_clustering, min 0.54) karena memakai centroid hasil re-embed bersih
+  const rawClusterMerge = (params.settings.threshold_clustering ?? 0.6) - 0.05;
+  const mergeThreshold = Math.max(0.54, Math.min(0.8, rawClusterMerge));
+  const studentAssignThreshold = Math.min(
+    0.85,
+    Math.max(0.62, (params.settings.threshold_recognition ?? 0.6) + 0.04)
+  );
+  const marginMin = Math.max(0.06, params.settings.match_margin_min ?? 0.09);
 
   const removedSnapshotPaths: string[] = [];
   const students = params.students.map((s) => ({ ...s }));

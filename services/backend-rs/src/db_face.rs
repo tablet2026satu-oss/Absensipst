@@ -2,8 +2,10 @@ use std::{collections::HashMap, path::Path};
 
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+
+pub const FACE_REJECTION_LOG_CAP: i64 = 1000;
 
 use crate::{
     attendance::{
@@ -79,6 +81,51 @@ pub struct FaceEventInput {
     pub quality_score: f64,
     pub embedding: Option<Vec<f32>>,
     pub snapshot_rel_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct FaceRejectionLogInput {
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub camera_id: i64,
+    #[serde(default)]
+    pub camera_name: Option<String>,
+    pub stage: String,
+    #[serde(default)]
+    pub pass_mode: String,
+    pub reason_code: String,
+    pub reason_label: String,
+    #[serde(default)]
+    pub measured_value: f64,
+    #[serde(default)]
+    pub threshold_value: f64,
+    #[serde(default)]
+    pub operator: String,
+    #[serde(default)]
+    pub unit: String,
+    #[serde(default)]
+    pub metrics: Value,
+    #[serde(default)]
+    pub detail_text: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FaceRejectionLogRow {
+    pub id: i64,
+    pub created_at: String,
+    pub camera_id: i64,
+    pub camera_name: String,
+    pub stage: String,
+    pub pass_mode: String,
+    pub reason_code: String,
+    pub reason_label: String,
+    pub measured_value: f64,
+    pub threshold_value: f64,
+    pub operator: String,
+    pub unit: String,
+    pub metrics: Value,
+    pub detail_text: String,
 }
 
 impl DbPool {
@@ -776,6 +823,32 @@ impl DbPool {
             let (passed_snapshot_gate, threshold_q) =
                 passes_snapshot_quality_threshold(input.quality_score, min_q);
             if input.student_id.is_none() && !passed_snapshot_gate {
+                let _ = insert_face_rejection_logs_tx(
+                    &tx,
+                    &[FaceRejectionLogInput {
+                        created_at: Some(now.date_time_str.clone()),
+                        camera_id: cam.id,
+                        camera_name: Some(cam.nama_kamera.clone()),
+                        stage: "SNAPSHOT_GATE".to_string(),
+                        pass_mode: "BACKEND".to_string(),
+                        reason_code: "backend_snapshot_quality_too_low".to_string(),
+                        reason_label: "Kualitas Snapshot Ditolak Backend".to_string(),
+                        measured_value: input.quality_score,
+                        threshold_value: threshold_q,
+                        operator: "<".to_string(),
+                        unit: "score".to_string(),
+                        metrics: json!({
+                            "quality": (input.quality_score * 1000.0).round() / 1000.0,
+                            "confidence": (input.confidence * 1000.0).round() / 1000.0,
+                        }),
+                        detail_text: format!(
+                            "Kualitas {:.3} < ambang backend {:.3} untuk klaster anonim.",
+                            input.quality_score, threshold_q
+                        ),
+                    }],
+                    &now.date_time_str,
+                );
+                tx.commit()?;
                 trash_snapshot_if_local(data_dir, input.snapshot_rel_path.as_deref());
                 return Ok(FaceEventOutcome {
                     http_body: json!({
@@ -1520,6 +1593,7 @@ impl DbPool {
                     aktif: cam.aktif,
                     connected,
                     fps: tel.map(|t| t.fps).unwrap_or(0.0),
+                    target_fps: tel.and_then(|t| t.target_fps).unwrap_or(cam.fps as f64),
                     frames_decoded: tel.map(|t| t.frames_decoded).unwrap_or(0),
                     raw_faces_seen: tel.map(|t| t.raw_faces_seen).unwrap_or(0),
                     dropped_filter: tel.map(|t| t.dropped_filter).unwrap_or(0),
@@ -1542,6 +1616,8 @@ impl DbPool {
         let mut obj = serde_json::Map::new();
         obj.insert("app_version".into(), json!(APP_VERSION));
         obj.insert("engine".into(), json!(engine));
+        obj.insert("detector_name".into(), json!(runtime.detector_name));
+        obj.insert("detector_runtime".into(), json!(runtime.detector_runtime));
         obj.insert("node_env".into(), json!(node_env));
         obj.insert("timezone".into(), json!("Asia/Jakarta"));
         obj.insert("server_time_wib".into(), json!(now_str));
@@ -1620,6 +1696,380 @@ impl DbPool {
         }
         Ok(Value::Object(map))
     }
+
+    // =========================================================================
+    // FACE REJECTION LOGS (FIFO CAP 1000)
+    // =========================================================================
+
+    pub fn insert_face_rejection_logs(
+        &self,
+        entries: &[FaceRejectionLogInput],
+        fallback_now: &str,
+    ) -> Result<usize, DbOpError> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let inserted = {
+            let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let tx = conn.transaction()?;
+            let n = insert_face_rejection_logs_tx(&tx, entries, fallback_now)?;
+            tx.commit()?;
+            n
+        };
+        Ok(inserted)
+    }
+
+    pub fn query_face_rejection_logs(
+        &self,
+        stage_filter: Option<&str>,
+        reason_filter: Option<&str>,
+        camera_filter: Option<i64>,
+        search_q: Option<&str>,
+        limit: i64,
+    ) -> Result<Value, DbOpError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let cameras = read_cameras_conn(&conn)?;
+        let safe_limit = limit.clamp(1, FACE_REJECTION_LOG_CAP) as usize;
+
+        let mut stmt = conn.prepare(
+            "SELECT id, created_at, camera_id, camera_name, stage, pass_mode,
+                    reason_code, reason_label, measured_value, threshold_value,
+                    operator, unit, metrics_json, detail_text
+             FROM face_rejection_logs
+             ORDER BY id DESC
+             LIMIT ?1",
+        )?;
+        let all_rows = stmt
+            .query_map(params![FACE_REJECTION_LOG_CAP], |r| {
+                let metrics_raw: String = r.get(12)?;
+                let metrics = serde_json::from_str::<Value>(&metrics_raw).unwrap_or_else(|_| json!({}));
+                Ok(FaceRejectionLogRow {
+                    id: r.get(0)?,
+                    created_at: r.get(1)?,
+                    camera_id: r.get(2)?,
+                    camera_name: r.get(3)?,
+                    stage: r.get(4)?,
+                    pass_mode: r.get(5)?,
+                    reason_code: r.get(6)?,
+                    reason_label: r.get(7)?,
+                    measured_value: r.get(8)?,
+                    threshold_value: r.get(9)?,
+                    operator: r.get(10)?,
+                    unit: r.get(11)?,
+                    metrics,
+                    detail_text: r.get(13)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let total_stored = all_rows.len();
+
+        #[derive(Default)]
+        struct ReasonAcc {
+            reason_code: String,
+            reason_label: String,
+            stage: String,
+            count: usize,
+            sum_measured: f64,
+            sum_threshold: f64,
+            unit: String,
+        }
+
+        let mut stage_counts: HashMap<&'static str, usize> = HashMap::from([
+            ("DETECTION", 0),
+            ("SNAPSHOT_GATE", 0),
+            ("MATCHING", 0),
+            ("VOTING", 0),
+        ]);
+        let mut reason_map: HashMap<String, ReasonAcc> = HashMap::new();
+
+        for row in &all_rows {
+            if let Some(c) = stage_counts.get_mut(row.stage.as_str()) {
+                *c += 1;
+            }
+            let entry = reason_map
+                .entry(row.reason_code.clone())
+                .or_insert_with(|| ReasonAcc {
+                    reason_code: row.reason_code.clone(),
+                    reason_label: row.reason_label.clone(),
+                    stage: row.stage.clone(),
+                    count: 0,
+                    sum_measured: 0.0,
+                    sum_threshold: 0.0,
+                    unit: row.unit.clone(),
+                });
+            entry.count += 1;
+            if row.measured_value.is_finite() {
+                entry.sum_measured += row.measured_value;
+            }
+            if row.threshold_value.is_finite() {
+                entry.sum_threshold += row.threshold_value;
+            }
+        }
+
+        let summary_by_stage: Vec<Value> = ["DETECTION", "SNAPSHOT_GATE", "MATCHING", "VOTING"]
+            .into_iter()
+            .map(|st| {
+                let count = *stage_counts.get(st).unwrap_or(&0);
+                let ratio = if total_stored > 0 {
+                    count as f64 / total_stored as f64
+                } else {
+                    0.0
+                };
+                json!({
+                    "stage": st,
+                    "count": count,
+                    "ratio": ratio,
+                })
+            })
+            .collect();
+
+        let mut reason_list: Vec<ReasonAcc> = reason_map.into_values().collect();
+        reason_list.sort_by(|a, b| {
+            b.count
+                .cmp(&a.count)
+                .then_with(|| a.reason_code.cmp(&b.reason_code))
+        });
+
+        let summary_by_reason: Vec<Value> = reason_list
+            .into_iter()
+            .map(|r| {
+                let ratio = if total_stored > 0 {
+                    r.count as f64 / total_stored as f64
+                } else {
+                    0.0
+                };
+                let avg_measured = if r.count > 0 {
+                    r.sum_measured / r.count as f64
+                } else {
+                    0.0
+                };
+                let avg_threshold = if r.count > 0 {
+                    r.sum_threshold / r.count as f64
+                } else {
+                    0.0
+                };
+                json!({
+                    "reason_code": r.reason_code,
+                    "reason_label": r.reason_label,
+                    "stage": r.stage,
+                    "count": r.count,
+                    "ratio": ratio,
+                    "avg_measured": avg_measured,
+                    "avg_threshold": avg_threshold,
+                    "unit": r.unit,
+                })
+            })
+            .collect();
+
+        let stage_norm = stage_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "ALL");
+        let reason_norm = reason_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "ALL");
+        let q_lower = search_q
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let filtered_logs: Vec<FaceRejectionLogRow> = all_rows
+            .into_iter()
+            .filter(|row| {
+                if let Some(st) = stage_norm {
+                    if row.stage != st {
+                        return false;
+                    }
+                }
+                if let Some(rc) = reason_norm {
+                    if row.reason_code != rc {
+                        return false;
+                    }
+                }
+                if let Some(cid) = camera_filter {
+                    if row.camera_id != cid {
+                        return false;
+                    }
+                }
+                if let Some(ref q) = q_lower {
+                    let hay = format!(
+                        "{} {} {} {} {} {} {} {}",
+                        row.created_at,
+                        row.camera_name,
+                        row.stage,
+                        row.pass_mode,
+                        row.reason_code,
+                        row.reason_label,
+                        row.detail_text,
+                        row.metrics
+                    )
+                    .to_lowercase();
+                    if !hay.contains(q) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .take(safe_limit)
+            .collect();
+
+        let cam_items: Vec<Value> = cameras
+            .into_iter()
+            .map(|c| json!({ "id": c.id, "nama_kamera": c.nama_kamera }))
+            .collect();
+
+        Ok(json!({
+            "ok": true,
+            "cap": FACE_REJECTION_LOG_CAP,
+            "total_stored": total_stored,
+            "logs": filtered_logs,
+            "summary_by_reason": summary_by_reason,
+            "summary_by_stage": summary_by_stage,
+            "cameras": cam_items,
+        }))
+    }
+
+    pub fn clear_face_rejection_logs(&self) -> Result<usize, DbOpError> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let deleted = conn.execute("DELETE FROM face_rejection_logs", [])?;
+        Ok(deleted)
+    }
+}
+
+fn normalize_rejection_stage(stage: &str) -> &'static str {
+    match stage.trim().to_ascii_uppercase().as_str() {
+        "DETECTION" => "DETECTION",
+        "SNAPSHOT_GATE" => "SNAPSHOT_GATE",
+        "MATCHING" => "MATCHING",
+        "VOTING" => "VOTING",
+        _ => "DETECTION",
+    }
+}
+
+fn normalize_rejection_pass_mode(mode: &str) -> &'static str {
+    match mode.trim().to_ascii_uppercase().as_str() {
+        "FULL_FRAME_640" => "FULL_FRAME_640",
+        "ROI_320" => "ROI_320",
+        "STATIC_IMAGE" => "STATIC_IMAGE",
+        "BACKEND" => "BACKEND",
+        _ => "ROI_320",
+    }
+}
+
+fn normalize_rejection_operator(op: &str) -> &'static str {
+    match op.trim() {
+        "<" => "<",
+        ">" => ">",
+        "!=" => "!=",
+        _ => "<",
+    }
+}
+
+pub(crate) fn insert_face_rejection_logs_tx(
+    tx: &Connection,
+    entries: &[FaceRejectionLogInput],
+    fallback_now: &str,
+) -> anyhow::Result<usize> {
+    if entries.is_empty() {
+        return Ok(0);
+    }
+    let mut cam_names: HashMap<i64, String> = HashMap::new();
+    {
+        let mut stmt = tx.prepare("SELECT id, nama_kamera FROM cameras")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (cid, name) = row?;
+            cam_names.insert(cid, name);
+        }
+    }
+
+    let mut inserted = 0usize;
+    {
+        let mut insert_stmt = tx.prepare(
+            "INSERT INTO face_rejection_logs (
+                created_at, camera_id, camera_name, stage, pass_mode,
+                reason_code, reason_label, measured_value, threshold_value,
+                operator, unit, metrics_json, detail_text
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        )?;
+
+        for item in entries {
+            let code = item.reason_code.trim();
+            if code.is_empty() {
+                continue;
+            }
+            let created_at = item
+                .created_at
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(fallback_now);
+            let cam_name = item
+                .camera_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    if item.camera_id <= 0 {
+                        "Upload / Foto Statis".to_string()
+                    } else {
+                        cam_names
+                            .get(&item.camera_id)
+                            .cloned()
+                            .unwrap_or_else(|| format!("Kamera #{}", item.camera_id))
+                    }
+                });
+            let measured = if item.measured_value.is_finite() {
+                item.measured_value
+            } else {
+                0.0
+            };
+            let threshold = if item.threshold_value.is_finite() {
+                item.threshold_value
+            } else {
+                0.0
+            };
+            let metrics_json = if item.metrics.is_object() {
+                serde_json::to_string(&item.metrics).unwrap_or_else(|_| "{}".to_string())
+            } else {
+                "{}".to_string()
+            };
+            let label = if item.reason_label.trim().is_empty() {
+                code
+            } else {
+                item.reason_label.trim()
+            };
+
+            insert_stmt.execute(params![
+                created_at,
+                item.camera_id.max(0),
+                cam_name,
+                normalize_rejection_stage(&item.stage),
+                normalize_rejection_pass_mode(&item.pass_mode),
+                code,
+                label,
+                measured,
+                threshold,
+                normalize_rejection_operator(&item.operator),
+                item.unit.trim(),
+                metrics_json,
+                item.detail_text.trim(),
+            ])?;
+            inserted += 1;
+        }
+    }
+
+    if inserted > 0 {
+        tx.execute(
+            "DELETE FROM face_rejection_logs
+             WHERE id NOT IN (
+               SELECT id FROM face_rejection_logs ORDER BY id DESC LIMIT ?1
+             )",
+            params![FACE_REJECTION_LOG_CAP],
+        )?;
+    }
+
+    Ok(inserted)
 }
 
 pub(crate) fn read_cameras_conn(conn: &Connection) -> anyhow::Result<Vec<CameraRecord>> {
@@ -1866,5 +2316,78 @@ mod tests {
             .unwrap();
         assert_eq!(r4.http_body["cluster_id"].as_i64(), Some(cid2));
         assert_eq!(db.cluster_index_stats(), (true, 2));
+    }
+
+    #[test]
+    fn test_face_rejection_logs_fifo_cap_1000_and_summary() {
+        let tmp = TempDir::new().unwrap();
+        let db = DbPool::open(&tmp.path().join("absensi.sqlite")).unwrap();
+        let now = JakartaNowParts::now();
+        let cam = db
+            .create_camera(
+                "Gerbang Utama",
+                1,
+                "rtsp://127.0.0.1/stream1",
+                "1920x1080",
+                5,
+                true,
+                None,
+                None,
+                None,
+                &now.date_time_str,
+            )
+            .unwrap();
+
+        let mut batch = Vec::with_capacity(1050);
+        for i in 0..1050 {
+            let is_match = i % 3 == 0;
+            batch.push(FaceRejectionLogInput {
+                created_at: Some(now.date_time_str.clone()),
+                camera_id: cam.id,
+                camera_name: None,
+                stage: if is_match { "MATCHING" } else { "DETECTION" }.to_string(),
+                pass_mode: "ROI_320".to_string(),
+                reason_code: if is_match {
+                    "match_below_threshold"
+                } else {
+                    "too_blurry"
+                }
+                .to_string(),
+                reason_label: if is_match {
+                    "Cosine di Bawah Threshold"
+                } else {
+                    "Blur Laplacian Terlalu Tinggi"
+                }
+                .to_string(),
+                measured_value: if is_match { 0.52 } else { 62.0 },
+                threshold_value: if is_match { 0.60 } else { 85.0 },
+                operator: "<".to_string(),
+                unit: if is_match { "cos" } else { "pts" }.to_string(),
+                metrics: json!({ "seq": i }),
+                detail_text: format!("seq={i}"),
+            });
+        }
+        let inserted = db
+            .insert_face_rejection_logs(&batch, &now.date_time_str)
+            .unwrap();
+        assert_eq!(inserted, 1050);
+
+        let res = db
+            .query_face_rejection_logs(None, None, None, None, FACE_REJECTION_LOG_CAP)
+            .unwrap();
+        assert_eq!(res["total_stored"].as_i64(), Some(1000));
+        let logs = res["logs"].as_array().unwrap();
+        assert_eq!(logs.len(), 1000);
+        // Oldest 50 (seq 0..49) must be evicted; newest (seq 1049) must be first
+        assert_eq!(logs[0]["metrics"]["seq"].as_i64(), Some(1049));
+        assert_eq!(logs[999]["metrics"]["seq"].as_i64(), Some(50));
+        assert_eq!(logs[0]["camera_name"].as_str(), Some("Gerbang Utama"));
+
+        let reasons = res["summary_by_reason"].as_array().unwrap();
+        assert_eq!(reasons.len(), 2);
+        assert_eq!(reasons[0]["reason_code"].as_str(), Some("too_blurry"));
+
+        let deleted = db.clear_face_rejection_logs().unwrap();
+        assert_eq!(deleted, 1000);
     }
 }

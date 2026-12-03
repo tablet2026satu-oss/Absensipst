@@ -858,3 +858,26 @@ test('normalizeMaxFaceSize and computeCalibratedMinFacePx compute min-max calibr
   assert.equal(unlimited.maxWidthPercent, 0);
 });
 
+test('formatDetectorRuntimeLabel and formatEffectiveFpsLabel format runtime and measured vs target FPS', async () => {
+  const { formatDetectorRuntimeLabel, formatEffectiveFpsLabel } = await import('./attendanceEngine');
+
+  assert.equal(
+    formatDetectorRuntimeLabel('scrfd_10g', 'openvino_cpu'),
+    'SCRFD det_10g · OpenVINO CPU'
+  );
+  assert.equal(
+    formatDetectorRuntimeLabel('scrfd_10g', 'onnxruntime_cpu'),
+    'SCRFD det_10g · ONNXRuntime CPU'
+  );
+  assert.equal(
+    formatDetectorRuntimeLabel('blazeface', 'onnxruntime_cpu'),
+    'BlazeFace · ONNXRuntime CPU'
+  );
+  assert.equal(formatDetectorRuntimeLabel(null, null), 'SCRFD det_10g');
+
+  assert.equal(formatEffectiveFpsLabel(5.42, 6), '5.4 / 6');
+  assert.equal(formatEffectiveFpsLabel(0, 5), '0.0 / 5');
+  assert.equal(formatEffectiveFpsLabel(4.8, undefined), '4.8');
+});
+
+

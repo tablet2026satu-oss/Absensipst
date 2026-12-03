@@ -1281,3 +1281,39 @@ export function selectNextWaAccountRoundRobin<
   };
 }
 
+export function formatDetectorRuntimeLabel(
+  detectorName?: string | null,
+  detectorRuntime?: string | null
+): string {
+  const detRaw = String(detectorName || '').trim();
+  const rtRaw = String(detectorRuntime || '').trim();
+
+  const detLower = detRaw.toLowerCase();
+  const detLabel =
+    detLower === 'scrfd_10g'
+      ? 'SCRFD det_10g'
+      : detLower === 'blazeface'
+        ? 'BlazeFace'
+        : detRaw || 'SCRFD det_10g';
+
+  const rtLower = rtRaw.toLowerCase();
+  const rtLabel =
+    rtLower === 'openvino_cpu'
+      ? 'OpenVINO CPU'
+      : rtLower === 'onnxruntime_cpu'
+        ? 'ONNXRuntime CPU'
+        : rtRaw;
+
+  return rtLabel ? `${detLabel} · ${rtLabel}` : detLabel;
+}
+
+export function formatEffectiveFpsLabel(measuredFps: number, targetFps?: number | null): string {
+  const safeMeasured = Number.isFinite(Number(measuredFps)) && Number(measuredFps) >= 0 ? Number(measuredFps) : 0;
+  const safeTarget = Number(targetFps);
+  if (Number.isFinite(safeTarget) && safeTarget > 0) {
+    return `${safeMeasured.toFixed(1)} / ${Math.round(safeTarget)}`;
+  }
+  return safeMeasured.toFixed(1);
+}
+
+

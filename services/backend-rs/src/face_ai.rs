@@ -22,6 +22,7 @@ pub struct WorkerCameraStat {
     pub aktif: bool,
     pub connected: bool,
     pub fps: f64,
+    pub target_fps: f64,
     pub frames_decoded: i64,
     pub raw_faces_seen: i64,
     pub dropped_filter: i64,
@@ -40,6 +41,7 @@ pub struct CameraTelemetryPatch {
     pub connected: bool,
     pub last_error: Option<String>,
     pub fps: Option<f64>,
+    pub target_fps: Option<f64>,
     pub frames_decoded: Option<i64>,
     pub raw_faces_seen: Option<i64>,
     pub dropped_filter: Option<i64>,
@@ -57,6 +59,7 @@ pub struct StoredCameraTelemetry {
     pub connected: bool,
     pub last_error: Option<String>,
     pub fps: f64,
+    pub target_fps: Option<f64>,
     pub frames_decoded: i64,
     pub raw_faces_seen: i64,
     pub dropped_filter: i64,
@@ -76,6 +79,8 @@ pub struct FaceRuntimeInner {
     pub python_gallery_synced: bool,
     pub backend_url: Option<String>,
     pub backend_error: Option<String>,
+    pub detector_name: Option<String>,
+    pub detector_runtime: Option<String>,
     pub camera_telemetry: HashMap<i64, StoredCameraTelemetry>,
     pub last_camera_db_persist_ms: HashMap<i64, i64>,
     pub panggil_cooldown_ms: HashMap<String, i64>,
@@ -98,6 +103,9 @@ impl FaceRuntimeState {
         entry.last_error = patch.last_error;
         if let Some(v) = patch.fps {
             entry.fps = v;
+        }
+        if let Some(v) = patch.target_fps {
+            entry.target_fps = Some(v);
         }
         if let Some(v) = patch.frames_decoded {
             entry.frames_decoded = v;
@@ -153,6 +161,18 @@ impl FaceRuntimeState {
         if !online {
             guard.backend_error = None;
             guard.python_gallery_synced = false;
+            guard.detector_name = None;
+            guard.detector_runtime = None;
+        }
+    }
+
+    pub fn set_detector_info(&self, detector_name: Option<String>, detector_runtime: Option<String>) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if detector_name.is_some() {
+            guard.detector_name = detector_name;
+        }
+        if detector_runtime.is_some() {
+            guard.detector_runtime = detector_runtime;
         }
     }
 

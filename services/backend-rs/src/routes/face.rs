@@ -28,7 +28,7 @@ use crate::{
     attendance::{compute_quality_score, deterministic_vec_from_seed, JakartaNowParts},
     config::{now_epoch_ms, now_wib_datetime_str},
     db::DbOpError,
-    db_face::FaceEventInput,
+    db_face::{FaceEventInput, FaceRejectionLogInput, FACE_REJECTION_LOG_CAP},
     face_ai::{
         build_ffmpeg_live_preview_args, cosine_similarity, diagnose_ffmpeg_error,
         extract_jpeg_frames_from_chunk, format_manual_resolution, get_debug_detection_file_path,
@@ -69,10 +69,27 @@ pub fn router() -> Router<AppState> {
             post(internal_detection_stats),
         )
         .route("/api/internal/face-event", post(internal_face_event))
+        .route(
+            "/api/internal/face-rejection-logs",
+            post(internal_face_rejection_logs),
+        )
+        .route(
+            "/api/face-rejection-logs",
+            get(get_face_rejection_logs).delete(delete_face_rejection_logs),
+        )
         .route("/api/worker/status", get(worker_status))
         .route("/api/debug/detection", get(debug_detection_list))
         .route("/api/debug/detection/{filename}", get(debug_detection_file))
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
+}
+
+#[derive(Deserialize)]
+struct FaceRejectionLogsQuery {
+    stage: Option<String>,
+    reason_code: Option<String>,
+    camera_id: Option<i64>,
+    q: Option<String>,
+    limit: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -904,6 +921,31 @@ async fn enroll_student(
         let face_size_px = val_f64(body.get("faceSizePx")).unwrap_or(210.0);
         let thresh_conf = settings["threshold_confidence"].as_f64().unwrap_or(0.58);
         if confidence < thresh_conf {
+            let now_str = now_wib_datetime_str();
+            let _ = state.db.insert_face_rejection_logs(
+                &[FaceRejectionLogInput {
+                    created_at: Some(now_str.clone()),
+                    camera_id: 0,
+                    camera_name: Some("Upload / Foto Statis".to_string()),
+                    stage: "DETECTION".to_string(),
+                    pass_mode: "STATIC_IMAGE".to_string(),
+                    reason_code: "low_confidence".to_string(),
+                    reason_label: "Confidence Deteksi Terlalu Rendah".to_string(),
+                    measured_value: confidence,
+                    threshold_value: thresh_conf,
+                    operator: "<".to_string(),
+                    unit: "score".to_string(),
+                    metrics: json!({
+                        "student_id": id,
+                        "confidence": (confidence * 1000.0).round() / 1000.0,
+                        "face_h_px": face_size_px,
+                    }),
+                    detail_text: format!(
+                        "Enrollment siswa #{id} ditolak: confidence {confidence:.3} < threshold {thresh_conf:.3}."
+                    ),
+                }],
+                &now_str,
+            );
             return json_error(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 format!("Confidence {confidence} < threshold {thresh_conf}. Wajah diabaikan."),
@@ -1147,6 +1189,32 @@ async fn compare_face(
         .unwrap_or_else(|_| json!({}));
     let threshold = settings["threshold_recognition"].as_f64().unwrap_or(0.60);
     let matched = similarity >= threshold;
+    if !matched {
+        let now_str = now_wib_datetime_str();
+        let _ = state.db.insert_face_rejection_logs(
+            &[FaceRejectionLogInput {
+                created_at: Some(now_str.clone()),
+                camera_id: 0,
+                camera_name: Some("Upload / Foto Statis".to_string()),
+                stage: "MATCHING".to_string(),
+                pass_mode: "STATIC_IMAGE".to_string(),
+                reason_code: "compare_below_threshold".to_string(),
+                reason_label: "Perbandingan Dua Foto Tidak Cocok".to_string(),
+                measured_value: similarity,
+                threshold_value: threshold,
+                operator: "<".to_string(),
+                unit: "cos".to_string(),
+                metrics: json!({
+                    "top1_sim": (similarity * 1000.0).round() / 1000.0,
+                    "rec_thresh": (threshold * 1000.0).round() / 1000.0,
+                }),
+                detail_text: format!(
+                    "Compare {name1} vs {name2}: cosine {similarity:.3} < threshold {threshold:.3}."
+                ),
+            }],
+            &now_str,
+        );
+    }
 
     Json(json!({
         "similarity": similarity,
@@ -1233,12 +1301,18 @@ async fn internal_camera_heartbeat(
             .map(|v| v.as_str().map(str::to_string))
     };
 
+    state.face_runtime.set_detector_info(
+        val_opt_nonempty_str(body.get("detector_name")),
+        val_opt_nonempty_str(body.get("detector_runtime")),
+    );
+
     state.face_runtime.update_camera_telemetry(
         id,
         CameraTelemetryPatch {
             connected: online,
             last_error: err_opt.clone(),
             fps: val_f64(body.get("fps")),
+            target_fps: val_f64(body.get("target_fps")),
             frames_decoded: val_i64(body.get("frames_decoded")),
             raw_faces_seen: val_i64(body.get("raw_faces_seen")),
             dropped_filter: val_i64(body.get("dropped_filter")),
@@ -1376,6 +1450,86 @@ async fn internal_face_event(
     }
 }
 
+async fn internal_face_rejection_logs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(resp) = require_internal_access(&state, &headers, connect_info.as_ref().map(|e| &e.0))
+    {
+        return resp;
+    }
+
+    let entries: Vec<FaceRejectionLogInput> = if let Some(arr) = body.get("logs") {
+        serde_json::from_value(arr.clone()).unwrap_or_default()
+    } else if body.is_array() {
+        serde_json::from_value(body).unwrap_or_default()
+    } else {
+        serde_json::from_value::<FaceRejectionLogInput>(body)
+            .map(|item| vec![item])
+            .unwrap_or_default()
+    };
+
+    if entries.is_empty() {
+        return Json(json!({
+            "ok": true,
+            "inserted": 0,
+            "cap": FACE_REJECTION_LOG_CAP,
+        }))
+        .into_response();
+    }
+
+    let now_str = now_wib_datetime_str();
+    match state.db.insert_face_rejection_logs(&entries, &now_str) {
+        Ok(inserted) => Json(json!({
+            "ok": true,
+            "inserted": inserted,
+            "cap": FACE_REJECTION_LOG_CAP,
+        }))
+        .into_response(),
+        Err(e) => map_db_err(e),
+    }
+}
+
+async fn get_face_rejection_logs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<FaceRejectionLogsQuery>,
+) -> Response {
+    if let Err(resp) = require_auth(&state, &headers, Some(&["ADMIN", "BK"])) {
+        return resp;
+    }
+    let limit = query.limit.unwrap_or(FACE_REJECTION_LOG_CAP);
+    match state.db.query_face_rejection_logs(
+        query.stage.as_deref(),
+        query.reason_code.as_deref(),
+        query.camera_id,
+        query.q.as_deref(),
+        limit,
+    ) {
+        Ok(payload) => Json(payload).into_response(),
+        Err(e) => map_db_err(e),
+    }
+}
+
+async fn delete_face_rejection_logs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = require_auth(&state, &headers, Some(&["ADMIN"])) {
+        return resp;
+    }
+    match state.db.clear_face_rejection_logs() {
+        Ok(deleted) => Json(json!({
+            "ok": true,
+            "deleted": deleted,
+        }))
+        .into_response(),
+        Err(e) => map_db_err(e),
+    }
+}
+
 // =========================================================================
 // WORKER STATUS & DEBUG SNAPSHOTS
 // =========================================================================
@@ -1385,10 +1539,19 @@ async fn worker_status(State(state): State<AppState>, headers: HeaderMap) -> Res
         return resp;
     }
     let mut runtime = state.face_runtime.snapshot();
-    if !runtime.python_active {
+    if !runtime.python_active || runtime.detector_runtime.is_none() {
         if let Some(py_health) = call_face_service_get(&state, "/health", 2).await {
             if py_health.get("ok").and_then(Value::as_bool).unwrap_or(false) {
                 state.face_runtime.set_python_online(true, true);
+                let det_name = py_health
+                    .get("detector")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let det_runtime = py_health
+                    .get("detector_runtime")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                state.face_runtime.set_detector_info(det_name, det_runtime);
                 let web_url = py_health
                     .get("web_backend_url")
                     .and_then(Value::as_str)

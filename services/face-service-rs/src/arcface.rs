@@ -247,6 +247,14 @@ impl GalleryIndex {
             Err(_) => Vec::new(),
         }
     }
+
+    pub fn len(&self) -> usize {
+        self.index.read().size()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 #[cfg(test)]

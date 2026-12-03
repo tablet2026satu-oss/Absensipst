@@ -22,6 +22,7 @@ import { HadirView } from './components/HadirView';
 import { LoginView } from './components/LoginView';
 import { SetupWizardView } from './components/SetupWizardView';
 import { ProductionSetupView } from './components/ProductionSetupView';
+import { FaceRejectionLogsView } from './components/FaceRejectionLogsView';
 import { shouldPauseBackgroundBootstrap } from './lib/uiRefreshGuard';
 import type {
   AppDatabase,
@@ -42,14 +43,15 @@ const TAB_TITLES: Record<NavTab, string> = {
   clusters: 'Penamaan Wajah Anonim (Guru BK)',
   reviews: 'Face Update Review Bulanan (Guru BK)',
   cameras: 'Gerbang & Kamera RTSP',
+  'rejection-logs': 'Log Penolakan Deteksi & Pencocokan Wajah',
   schedules: 'Jadwal, Override Kelas & Exception',
   whatsapp: 'WhatsApp Gateway & Antrean',
   settings: 'Pengaturan Sistem, User & Notifikasi',
 };
 
 const ROLE_ALLOWED_TABS: Record<User['role'], NavTab[]> = {
-  ADMIN: ['dashboard', 'production-setup', 'attendance', 'reports', 'students', 'clusters', 'reviews', 'cameras', 'schedules', 'whatsapp', 'settings'],
-  BK: ['dashboard', 'attendance', 'reports', 'students', 'clusters', 'reviews', 'schedules', 'whatsapp'],
+  ADMIN: ['dashboard', 'production-setup', 'attendance', 'reports', 'students', 'clusters', 'reviews', 'cameras', 'rejection-logs', 'schedules', 'whatsapp', 'settings'],
+  BK: ['dashboard', 'attendance', 'reports', 'students', 'clusters', 'reviews', 'rejection-logs', 'schedules', 'whatsapp'],
   GURU: ['dashboard', 'attendance', 'reports'],
 };
 
@@ -801,6 +803,15 @@ export default function App() {
                 return res;
               }}
               onOpenPanggil={(camId) => navigateRoute('panggil', camId)}
+            />
+          )}
+
+          {activeTab === 'rejection-logs' && (
+            <FaceRejectionLogsView
+              currentUserRole={authUser.role}
+              cameras={db.cameras}
+              onNavigateToSettings={authUser.role === 'ADMIN' ? () => setActiveTab('settings') : undefined}
+              onNotify={notify}
             />
           )}
 

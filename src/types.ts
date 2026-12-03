@@ -340,6 +340,7 @@ export interface WorkerCameraStat {
   aktif: boolean;
   connected: boolean;
   fps: number;
+  target_fps?: number;
   frames_decoded: number;
   raw_faces_seen: number;
   dropped_filter: number;
@@ -404,6 +405,8 @@ export interface DebugDetectionFileEntry {
 export interface WorkerStatusResponse {
   app_version?: string;
   engine: 'MEDIAPIPE_ARCFACE_RUST' | 'INSIGHTFACE_PYTHON' | 'IDLE';
+  detector_name?: string | null;
+  detector_runtime?: string | null;
   node_env: string;
   timezone: string;
   server_time_wib: string;
@@ -452,3 +455,51 @@ export interface AppDatabase {
   settings: SettingsMap;
   storage_bytes_simulated: number;
 }
+
+export type FaceRejectionStage = 'DETECTION' | 'SNAPSHOT_GATE' | 'MATCHING' | 'VOTING';
+export type FaceRejectionPassMode = 'FULL_FRAME_640' | 'ROI_320' | 'STATIC_IMAGE' | 'BACKEND';
+
+export interface FaceRejectionLogEntry {
+  id: number;
+  created_at: string;
+  camera_id: number;
+  camera_name: string;
+  stage: FaceRejectionStage;
+  pass_mode: FaceRejectionPassMode;
+  reason_code: string;
+  reason_label: string;
+  measured_value: number;
+  threshold_value: number;
+  operator: '<' | '>' | '!=';
+  unit: string;
+  metrics: Record<string, number | string | boolean | null>;
+  detail_text: string;
+}
+
+export interface FaceRejectionReasonSummary {
+  reason_code: string;
+  reason_label: string;
+  stage: FaceRejectionStage;
+  count: number;
+  ratio: number;
+  avg_measured: number;
+  avg_threshold: number;
+  unit: string;
+}
+
+export interface FaceRejectionStageSummary {
+  stage: FaceRejectionStage;
+  count: number;
+  ratio: number;
+}
+
+export interface FaceRejectionLogsResponse {
+  ok: boolean;
+  cap: number;
+  total_stored: number;
+  logs: FaceRejectionLogEntry[];
+  summary_by_reason: FaceRejectionReasonSummary[];
+  summary_by_stage: FaceRejectionStageSummary[];
+  cameras: Array<{ id: number; nama_kamera: string }>;
+}
+

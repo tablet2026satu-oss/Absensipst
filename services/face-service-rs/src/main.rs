@@ -33,9 +33,12 @@ mod scrfd;
 mod tracker;
 
 use arcface::{cosine_similarity, match_1_to_n, GalleryEntry, GalleryIndex, MatchOutcome};
-use pipeline::{rank_largest_and_best_faces, AnalyzedFace, FacePipeline, GateDropStats};
+use pipeline::{
+    rank_largest_and_best_faces, AnalyzedFace, FacePipeline, GateDropStats, PipelineRejectionEvent,
+    RoiTarget,
+};
 use quality::{resolve_adaptive_threshold, QualityConfig};
-use scrfd::{compute_roi_around_bbox, RoiRect};
+use scrfd::compute_roi_around_bbox;
 use tracker::{BBox, BestOfNBuffer, IoUTracker, TrackCandidate, TrackVoteBuffer};
 
 const DEFAULT_STUDENT_COOLDOWN_SEC: f64 = 11.0;
@@ -62,15 +65,26 @@ impl PipelinePool {
         &self,
         rgb: &RgbImage,
         cfg: &QualityConfig,
-    ) -> anyhow::Result<(Vec<AnalyzedFace>, Option<&'static str>, GateDropStats)> {
+    ) -> anyhow::Result<(
+        Vec<AnalyzedFace>,
+        Option<&'static str>,
+        GateDropStats,
+        Vec<PipelineRejectionEvent>,
+    )> {
         let idx = self.next.fetch_add(1, Ordering::Relaxed) % self.sessions.len();
         let mut pipe = Arc::clone(&self.sessions[idx]).lock_owned().await;
         let img_owned = rgb.clone();
         let cfg_owned = cfg.clone();
         tokio::task::spawn_blocking(move || {
             let mut stats = GateDropStats::default();
-            let (faces, reason) = pipe.analyze_image(&img_owned, &cfg_owned, &mut stats)?;
-            Ok((faces, reason, stats))
+            let mut rejections = Vec::new();
+            let (faces, reason) = pipe.analyze_image_with_rejections(
+                &img_owned,
+                &cfg_owned,
+                &mut stats,
+                &mut rejections,
+            )?;
+            Ok((faces, reason, stats, rejections))
         })
         .await
         .map_err(|e| anyhow::anyhow!("Pipeline worker join error: {e}"))?
@@ -78,26 +92,34 @@ impl PipelinePool {
 
     async fn analyze_rtsp_pass(
         &self,
-        rgb: &RgbImage,
+        rgb: &Arc<RgbImage>,
         cfg: &QualityConfig,
-        active_rois: &[RoiRect],
+        active_rois: &[RoiTarget],
         run_full_scan: bool,
-    ) -> anyhow::Result<(Vec<AnalyzedFace>, Option<&'static str>, GateDropStats, bool)> {
+    ) -> anyhow::Result<(
+        Vec<AnalyzedFace>,
+        Option<&'static str>,
+        GateDropStats,
+        bool,
+        Vec<PipelineRejectionEvent>,
+    )> {
         let idx = self.next.fetch_add(1, Ordering::Relaxed) % self.sessions.len();
         let mut pipe = Arc::clone(&self.sessions[idx]).lock_owned().await;
-        let img_owned = rgb.clone();
+        let img_owned = Arc::clone(rgb);
         let cfg_owned = cfg.clone();
         let rois_owned = active_rois.to_vec();
         tokio::task::spawn_blocking(move || {
             let mut stats = GateDropStats::default();
-            let (faces, reason, ran_roi) = pipe.analyze_rtsp_pass(
-                &img_owned,
+            let mut rejections = Vec::new();
+            let (faces, reason, ran_roi) = pipe.analyze_rtsp_pass_with_rejections(
+                &*img_owned,
                 &cfg_owned,
                 &rois_owned,
                 run_full_scan,
                 &mut stats,
+                &mut rejections,
             )?;
-            Ok((faces, reason, stats, ran_roi))
+            Ok((faces, reason, stats, ran_roi, rejections))
         })
         .await
         .map_err(|e| anyhow::anyhow!("Pipeline RTSP worker join error: {e}"))?
@@ -204,50 +226,53 @@ fn apply_backend_settings_env_overrides(s: &mut BackendSettings) {
     if let Some(v) = env_f64("FACE_VOTE_WINDOW_SEC") {
         s.vote_window_sec = v.clamp(1.0, 60.0);
     }
-    if let Some(v) = env_f32("FACE_THRESHOLD_CONFIDENCE") {
+    if let Some(v) = env_f32("FACE_THRESHOLD_CONFIDENCE").or_else(|| env_f32("FACE_DET_CONFIDENCE_MIN")) {
         s.threshold_confidence = v.clamp(0.30, 0.99);
     }
-    if let Some(v) = env_f32("FACE_MIN_FACE_SIZE_TRACKING_PX").or_else(|| env_f32("FACE_MIN_FACE_SIZE")) {
+    if let Some(v) = env_f32("FACE_MIN_FACE_SIZE_TRACKING_PX")
+        .or_else(|| env_f32("FACE_MIN_SIZE_TRACKING_PX"))
+        .or_else(|| env_f32("FACE_MIN_FACE_SIZE"))
+    {
         s.min_face_size_tracking_px = v.clamp(32.0, 640.0);
         s.min_face_size = s.min_face_size_tracking_px;
     } else {
         s.min_face_size_tracking_px = s.min_face_size_tracking_px.max(s.min_face_size).clamp(32.0, 640.0);
         s.min_face_size = s.min_face_size_tracking_px;
     }
-    if let Some(v) = env_f32("FACE_MIN_FACE_SIZE_SNAPSHOT_PX") {
+    if let Some(v) = env_f32("FACE_MIN_FACE_SIZE_SNAPSHOT_PX").or_else(|| env_f32("FACE_MIN_SIZE_SNAPSHOT_PX")) {
         s.min_face_size_snapshot_px = v.clamp(48.0, 640.0);
     }
-    if let Some(v) = env_f32("FACE_MAX_FACE_SIZE") {
+    if let Some(v) = env_f32("FACE_MAX_FACE_SIZE").or_else(|| env_f32("FACE_MAX_SIZE_PX")) {
         s.max_face_size = v.clamp(0.0, 1280.0);
     }
-    if let Some(v) = env_f32("FACE_THRESHOLD_RECOGNITION") {
+    if let Some(v) = env_f32("FACE_THRESHOLD_RECOGNITION").or_else(|| env_f32("FACE_SIMILARITY_1N")) {
         s.threshold_recognition = v.clamp(0.30, 0.98);
     }
-    if let Some(v) = env_f32("FACE_MATCH_MARGIN_MIN") {
+    if let Some(v) = env_f32("FACE_MATCH_MARGIN_MIN").or_else(|| env_f32("FACE_MARGIN_TOP1_TOP2")) {
         s.match_margin_min = v.clamp(0.0, 0.50);
     }
-    if let Some(v) = env_f32("FACE_VOTE_THRESHOLD") {
+    if let Some(v) = env_f32("FACE_VOTE_THRESHOLD").or_else(|| env_f32("FACE_VOTE_SIMILARITY_MIN")) {
         s.vote_threshold = v.clamp(0.30, 0.98);
     }
-    if let Some(v) = env_f32("FACE_THRESHOLD_CLUSTERING") {
+    if let Some(v) = env_f32("FACE_THRESHOLD_CLUSTERING").or_else(|| env_f32("FACE_CLUSTERING_ANON_THRESHOLD")) {
         s.threshold_clustering = v.clamp(0.30, 0.98);
     }
-    if let Some(v) = env_f32("FACE_THRESHOLD_HIGH_QUALITY") {
+    if let Some(v) = env_f32("FACE_THRESHOLD_HIGH_QUALITY").or_else(|| env_f32("FACE_ADAPTIVE_HIGH_Q")) {
         s.threshold_high_quality = v.clamp(0.30, 0.95);
     }
-    if let Some(v) = env_f32("FACE_THRESHOLD_MID_QUALITY") {
+    if let Some(v) = env_f32("FACE_THRESHOLD_MID_QUALITY").or_else(|| env_f32("FACE_ADAPTIVE_MID_Q")) {
         s.threshold_mid_quality = v.clamp(0.30, 0.95);
     }
-    if let Some(v) = env_f32("FACE_BLUR_THRESHOLD") {
+    if let Some(v) = env_f32("FACE_BLUR_THRESHOLD").or_else(|| env_f32("FACE_BLUR_LAPLACIAN_MIN")) {
         s.blur_threshold = v.clamp(5.0, 500.0);
     }
-    if let Some(v) = env_f32("FACE_MAX_YAW_DEG") {
+    if let Some(v) = env_f32("FACE_MAX_YAW_DEG").or_else(|| env_f32("FACE_POSE_YAW_MAX")) {
         s.max_yaw_deg = v.clamp(5.0, 80.0);
     }
-    if let Some(v) = env_f32("FACE_MAX_PITCH_DEG") {
+    if let Some(v) = env_f32("FACE_MAX_PITCH_DEG").or_else(|| env_f32("FACE_POSE_PITCH_MAX")) {
         s.max_pitch_deg = v.clamp(5.0, 80.0);
     }
-    if let Some(v) = env_f32("FACE_MAX_ROLL_DEG") {
+    if let Some(v) = env_f32("FACE_MAX_ROLL_DEG").or_else(|| env_f32("FACE_POSE_ROLL_MAX")) {
         s.max_roll_deg = v.clamp(5.0, 60.0);
     }
     if let Some(v) = env_f32("FACE_IOI_MIN_PX") {
@@ -256,7 +281,7 @@ fn apply_backend_settings_env_overrides(s: &mut BackendSettings) {
     if let Some(v) = env_f32("FACE_MIN_SNAPSHOT_QUALITY") {
         s.min_snapshot_quality = v.clamp(0.40, 0.98);
     }
-    if let Some(v) = env_u8("FACE_CAPTURE_JPEG_QUALITY") {
+    if let Some(v) = env_u8("FACE_CAPTURE_JPEG_QUALITY").or_else(|| env_u8("FACE_JPEG_QUALITY")) {
         s.capture_jpeg_quality = v.clamp(60, 100);
     }
 }
@@ -289,6 +314,101 @@ impl From<&BackendSettings> for QualityConfig {
     }
 }
 
+const LUMA_GRID_W: usize = 32;
+const LUMA_GRID_H: usize = 18;
+const LUMA_GRID_LEN: usize = LUMA_GRID_W * LUMA_GRID_H;
+
+fn compute_luma_grid_signature(rgb: &RgbImage) -> [u8; LUMA_GRID_LEN] {
+    let mut out = [0u8; LUMA_GRID_LEN];
+    let w = rgb.width() as usize;
+    let h = rgb.height() as usize;
+    if w == 0 || h == 0 {
+        return out;
+    }
+    let raw = rgb.as_raw();
+    for gy in 0..LUMA_GRID_H {
+        let y = ((gy * h + h / 2) / LUMA_GRID_H).min(h - 1);
+        let row_off = y * w * 3;
+        for gx in 0..LUMA_GRID_W {
+            let x = ((gx * w + w / 2) / LUMA_GRID_W).min(w - 1);
+            let px = row_off + x * 3;
+            let r = raw[px] as u32;
+            let g = raw[px + 1] as u32;
+            let b = raw[px + 2] as u32;
+            out[gy * LUMA_GRID_W + gx] = ((77 * r + 150 * g + 29 * b) >> 8) as u8;
+        }
+    }
+    out
+}
+
+fn has_idle_motion(prev: &[u8; LUMA_GRID_LEN], cur: &[u8; LUMA_GRID_LEN]) -> bool {
+    let mut diff_sum: u64 = 0;
+    let mut changed_cells: usize = 0;
+    for i in 0..LUMA_GRID_LEN {
+        let d = prev[i].abs_diff(cur[i]);
+        diff_sum += d as u64;
+        if d >= 16 {
+            changed_cells += 1;
+        }
+    }
+    (diff_sum * 1000 >= (LUMA_GRID_LEN as u64) * 255 * 5) || changed_cells >= 12
+}
+
+fn evaluate_hnsw_match(
+    candidates: &[(i64, f32)],
+    gallery_len: usize,
+    threshold: f32,
+    margin_min: f32,
+) -> Option<MatchOutcome> {
+    if gallery_len == 0 {
+        return Some(MatchOutcome {
+            best_id: None,
+            best_similarity: 0.0,
+            second_similarity: 0.0,
+            margin: 0.0,
+            reject_reason: None,
+        });
+    }
+    let &(top1_id, top1_sim_raw) = candidates.first()?;
+    let top1_sim = top1_sim_raw.max(0.0);
+    let has_runner_up = gallery_len > 1 && candidates.len() > 1;
+    let top2_sim = if has_runner_up {
+        candidates[1].1.max(0.0)
+    } else {
+        0.0
+    };
+    let margin = if has_runner_up {
+        (top1_sim - top2_sim).max(0.0)
+    } else {
+        top1_sim
+    };
+    if top1_sim < threshold {
+        return Some(MatchOutcome {
+            best_id: None,
+            best_similarity: top1_sim,
+            second_similarity: top2_sim,
+            margin,
+            reject_reason: Some("below_threshold"),
+        });
+    }
+    if has_runner_up && margin < margin_min {
+        return Some(MatchOutcome {
+            best_id: None,
+            best_similarity: top1_sim,
+            second_similarity: top2_sim,
+            margin,
+            reject_reason: Some("ambiguous_margin"),
+        });
+    }
+    Some(MatchOutcome {
+        best_id: Some(top1_id),
+        best_similarity: top1_sim,
+        second_similarity: top2_sim,
+        margin,
+        reject_reason: None,
+    })
+}
+
 struct CameraWorkerMetrics {
     frames_decoded: u64,
     frame_seq: u64,
@@ -298,6 +418,10 @@ struct CameraWorkerMetrics {
     matched_dispatched: u64,
     anonymous_dispatched: u64,
     watchdog_restarts: u64,
+    measured_fps: f64,
+    last_discovery_sec: f64,
+    last_idle_luma: Option<[u8; LUMA_GRID_LEN]>,
+    was_idle_motion: bool,
     last_frame_at: Option<String>,
     last_face_at: Option<String>,
     last_detect_at: Option<String>,
@@ -311,6 +435,9 @@ struct CameraWorkerMetrics {
     cached_storage_paused_90: bool,
     win_start_wib: String,
     win_stats: GateDropStats,
+    rejection_pending: Vec<serde_json::Value>,
+    rejection_throttle: HashMap<(u64, String), f64>,
+    last_rejection_flush_sec: f64,
 }
 
 impl CameraWorkerMetrics {
@@ -324,6 +451,10 @@ impl CameraWorkerMetrics {
             matched_dispatched: 0,
             anonymous_dispatched: 0,
             watchdog_restarts: 0,
+            measured_fps: 0.0,
+            last_discovery_sec: 0.0,
+            last_idle_luma: None,
+            was_idle_motion: false,
             last_frame_at: None,
             last_face_at: None,
             last_detect_at: None,
@@ -337,6 +468,9 @@ impl CameraWorkerMetrics {
             cached_storage_paused_90: false,
             win_start_wib: now_wib_str(),
             win_stats: GateDropStats::default(),
+            rejection_pending: Vec::with_capacity(32),
+            rejection_throttle: HashMap::new(),
+            last_rejection_flush_sec: now_sec,
         }
     }
 
@@ -350,6 +484,104 @@ impl CameraWorkerMetrics {
         self.win_stats.dropped_pose += s.dropped_pose;
         self.win_stats.passed_embedding += s.passed_embedding;
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_rejection(
+        &mut self,
+        now_sec: f64,
+        cam_id: i64,
+        throttle_bucket: u64,
+        stage: &str,
+        pass_mode: &str,
+        reason_code: &str,
+        reason_label: &str,
+        measured_value: f64,
+        threshold_value: f64,
+        operator: &str,
+        unit: &str,
+        metrics: serde_json::Value,
+        detail_text: String,
+    ) {
+        if self.rejection_pending.len() >= 80 {
+            return;
+        }
+        let key = (throttle_bucket, reason_code.to_string());
+        if let Some(&prev_sec) = self.rejection_throttle.get(&key) {
+            if now_sec - prev_sec < 1.5 {
+                return;
+            }
+        }
+        self.rejection_throttle.insert(key, now_sec);
+        if self.rejection_throttle.len() > 256 {
+            self.rejection_throttle
+                .retain(|_, ts| now_sec - *ts < 10.0);
+        }
+
+        self.rejection_pending.push(serde_json::json!({
+            "created_at": now_wib_str(),
+            "camera_id": cam_id,
+            "stage": stage,
+            "pass_mode": pass_mode,
+            "reason_code": reason_code,
+            "reason_label": reason_label,
+            "measured_value": measured_value,
+            "threshold_value": threshold_value,
+            "operator": operator,
+            "unit": unit,
+            "metrics": metrics,
+            "detail_text": detail_text,
+        }));
+    }
+
+    fn push_pipeline_rejections(
+        &mut self,
+        now_sec: f64,
+        cam_id: i64,
+        events: &[PipelineRejectionEvent],
+    ) {
+        for ev in events {
+            let cx = ((ev.bbox[0] + ev.bbox[2]) * 0.5).max(0.0) as u64;
+            let cy = ((ev.bbox[1] + ev.bbox[3]) * 0.5).max(0.0) as u64;
+            let bucket = ((cx / 120) << 16) | (cy / 120);
+            self.push_rejection(
+                now_sec,
+                cam_id,
+                bucket,
+                ev.stage,
+                ev.pass_mode,
+                ev.reason_code,
+                ev.reason_label,
+                ev.measured_value,
+                ev.threshold_value,
+                ev.operator,
+                ev.unit,
+                ev.metrics.clone(),
+                ev.detail_text.clone(),
+            );
+        }
+    }
+}
+
+fn spawn_post_rejection_logs(
+    url: String,
+    internal_token: String,
+    client: reqwest::Client,
+    logs: Vec<serde_json::Value>,
+) {
+    if logs.is_empty() {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut req = client
+            .post(format!("{url}/api/internal/face-rejection-logs"))
+            .json(&serde_json::json!({ "logs": logs }));
+        if !internal_token.is_empty() {
+            req = req.header("X-Internal-Token", internal_token);
+        }
+        if let Err(e) = req.send().await {
+            tracing::debug!("Gagal mengirim batch face-rejection-logs: {e}");
+        }
+    });
 }
 
 #[derive(Deserialize)]
@@ -554,7 +786,7 @@ async fn enroll_or_embed(
         cfg.min_confidence = mc.clamp(0.30, 0.99);
     }
 
-    let (faces, reject_reason, _) = state
+    let (faces, reject_reason, _, rejections) = state
         .pipeline_pool
         .analyze(&img, &cfg)
         .await
@@ -568,6 +800,51 @@ async fn enroll_or_embed(
         })?;
 
     if faces.is_empty() {
+        let url = state.backend_url.read().await.clone();
+        let logs: Vec<serde_json::Value> = if rejections.is_empty() {
+            vec![serde_json::json!({
+                "created_at": now_wib_str(),
+                "camera_id": 0,
+                "stage": "DETECTION",
+                "pass_mode": "STATIC_IMAGE",
+                "reason_code": "no_face_detected",
+                "reason_label": "Tidak Ada Wajah Terdeteksi pada Foto",
+                "measured_value": 0.0,
+                "threshold_value": cfg.min_confidence,
+                "operator": "<",
+                "unit": "score",
+                "metrics": {},
+                "detail_text": "Detektor tidak menemukan wajah pada foto yang diunggah (/enroll)."
+            })]
+        } else {
+            rejections
+                .iter()
+                .take(4)
+                .map(|ev| {
+                    serde_json::json!({
+                        "created_at": now_wib_str(),
+                        "camera_id": 0,
+                        "stage": ev.stage,
+                        "pass_mode": "STATIC_IMAGE",
+                        "reason_code": ev.reason_code,
+                        "reason_label": ev.reason_label,
+                        "measured_value": ev.measured_value,
+                        "threshold_value": ev.threshold_value,
+                        "operator": ev.operator,
+                        "unit": ev.unit,
+                        "metrics": ev.metrics,
+                        "detail_text": ev.detail_text,
+                    })
+                })
+                .collect()
+        };
+        spawn_post_rejection_logs(
+            url,
+            state.internal_token.clone(),
+            reqwest::Client::new(),
+            logs,
+        );
+
         let msg = if let Some(r) = reject_reason {
             format!("Wajah ditolak filter kualitas ({r}).")
         } else {
@@ -604,7 +881,7 @@ async fn compare_faces(
 
     let mut cfg = state.quality_cfg.read().await.clone();
     cfg.min_face_size = cfg.min_face_size.min(95.0);
-    let (faces1, r1, _) = state
+    let (faces1, r1, _, rej1) = state
         .pipeline_pool
         .analyze(&img1, &cfg)
         .await
@@ -616,7 +893,7 @@ async fn compare_faces(
                 }),
             )
         })?;
-    let (faces2, r2, _) = state
+    let (faces2, r2, _, rej2) = state
         .pipeline_pool
         .analyze(&img2, &cfg)
         .await
@@ -630,6 +907,30 @@ async fn compare_faces(
         })?;
 
     if faces1.is_empty() || faces2.is_empty() {
+        let url = state.backend_url.read().await.clone();
+        let mut logs = Vec::new();
+        for ev in rej1.iter().chain(rej2.iter()).take(4) {
+            logs.push(serde_json::json!({
+                "created_at": now_wib_str(),
+                "camera_id": 0,
+                "stage": ev.stage,
+                "pass_mode": "STATIC_IMAGE",
+                "reason_code": ev.reason_code,
+                "reason_label": ev.reason_label,
+                "measured_value": ev.measured_value,
+                "threshold_value": ev.threshold_value,
+                "operator": ev.operator,
+                "unit": ev.unit,
+                "metrics": ev.metrics,
+                "detail_text": ev.detail_text,
+            }));
+        }
+        spawn_post_rejection_logs(
+            url,
+            state.internal_token.clone(),
+            reqwest::Client::new(),
+            logs,
+        );
         return Err((
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(ErrorBody {
@@ -646,6 +947,35 @@ async fn compare_faces(
     let sim = cosine_similarity(&f1.embedding, &f2.embedding);
     let threshold = cfg.threshold_recognition;
     let is_match = sim >= threshold;
+    if !is_match {
+        let url = state.backend_url.read().await.clone();
+        spawn_post_rejection_logs(
+            url,
+            state.internal_token.clone(),
+            reqwest::Client::new(),
+            vec![serde_json::json!({
+                "created_at": now_wib_str(),
+                "camera_id": 0,
+                "stage": "MATCHING",
+                "pass_mode": "STATIC_IMAGE",
+                "reason_code": "compare_below_threshold",
+                "reason_label": "Perbandingan Dua Foto Tidak Cocok",
+                "measured_value": sim,
+                "threshold_value": threshold,
+                "operator": "<",
+                "unit": "cos",
+                "metrics": {
+                    "top1_sim": (sim * 1000.0).round() / 1000.0,
+                    "rec_thresh": (threshold * 1000.0).round() / 1000.0,
+                    "q1": (f1.quality_score * 1000.0).round() / 1000.0,
+                    "q2": (f2.quality_score * 1000.0).round() / 1000.0,
+                },
+                "detail_text": format!(
+                    "Compare dua foto (/compare): cosine {sim:.3} < threshold {threshold:.3}."
+                ),
+            })],
+        );
+    }
 
     Ok(Json(serde_json::json!({
         "similarity": (sim * 10000.0).round() / 10000.0,
@@ -795,18 +1125,22 @@ async fn send_online_heartbeat(
     state: &AppState,
     client: &reqwest::Client,
     cam_id: i64,
-    fps: u32,
+    target_fps: u32,
     ingest_mode: &str,
     m: &CameraWorkerMetrics,
 ) {
     let url = state.backend_url.read().await.clone();
+    let measured_fps_rounded = (m.measured_fps * 10.0).round() / 10.0;
     let res = client
         .post(format!("{url}/api/internal/cameras/{cam_id}/heartbeat"))
         .header("X-Internal-Token", &state.internal_token)
         .json(&serde_json::json!({
             "online": true,
             "connected": true,
-            "fps": fps,
+            "fps": measured_fps_rounded,
+            "target_fps": target_fps,
+            "detector_name": state.detector_name,
+            "detector_runtime": state.detector_runtime,
             "ingest_mode": ingest_mode,
             "frames_decoded": m.frames_decoded,
             "raw_faces_seen": m.raw_faces_seen,
@@ -865,6 +1199,24 @@ async fn flush_detection_stats_if_due(
     if let Err(e) = res {
         tracing::debug!("Camera #{cam_id}: gagal mengirim /api/internal/detection-stats: {e}");
     }
+}
+
+async fn flush_rejection_logs_if_due(
+    state: &AppState,
+    client: &reqwest::Client,
+    now_sec: f64,
+    m: &mut CameraWorkerMetrics,
+) {
+    if m.rejection_pending.is_empty() {
+        return;
+    }
+    if m.rejection_pending.len() < 25 && (now_sec - m.last_rejection_flush_sec) < 2.0 {
+        return;
+    }
+    m.last_rejection_flush_sec = now_sec;
+    let batch = std::mem::take(&mut m.rejection_pending);
+    let url = state.backend_url.read().await.clone();
+    spawn_post_rejection_logs(url, state.internal_token.clone(), client.clone(), batch);
 }
 
 fn draw_rect_outline(img: &mut RgbImage, bbox: [f32; 4], color: Rgb<u8>) {
@@ -1045,11 +1397,42 @@ async fn flush_exited_tracks(
     jpeg_quality: u8,
     student_cooldown_sec: f64,
     anon_cooldown_sec: f64,
+    vote_window_sec: f64,
     metrics: &mut CameraWorkerMetrics,
 ) {
     for etid in exited_tids {
+        let partial_vote = vote_buf.peek_unconfirmed_vote(etid);
         vote_buf.remove_track(etid);
         let (best_cand_opt, pending_student) = best_of_n.drain_on_exit(etid);
+        if pending_student.is_none() {
+            if let Some((v_sid, v_count)) = partial_vote {
+                if v_count < 2 {
+                    metrics.push_rejection(
+                        now_sec,
+                        cam_id,
+                        etid,
+                        "VOTING",
+                        "ROI_320",
+                        "vote_insufficient_on_exit",
+                        "Vote Belum Terpenuhi Saat Tracklet Keluar",
+                        v_count as f64,
+                        2.0,
+                        "<",
+                        "votes",
+                        serde_json::json!({
+                            "track_id": etid,
+                            "student_id": v_sid,
+                            "votes": v_count,
+                            "min_votes": 2,
+                            "vote_window_sec": vote_window_sec,
+                        }),
+                        format!(
+                            "Track #{etid} keluar frame sebelum 2 vote terpenuhi (hanya {v_count}/2 vote untuk siswa #{v_sid} dalam {vote_window_sec:.1}s)."
+                        ),
+                    );
+                }
+            }
+        }
         let Some(cand) = best_cand_opt else {
             continue;
         };
@@ -1106,7 +1489,7 @@ async fn process_camera_rgb_frame(
     cam: &CameraItem,
     fps: u32,
     ingest_mode: &str,
-    rgb: &RgbImage,
+    rgb: &Arc<RgbImage>,
     tracker: &mut IoUTracker,
     vote_buf: &mut TrackVoteBuffer,
     best_of_n: &mut BestOfNBuffer,
@@ -1121,9 +1504,14 @@ async fn process_camera_rgb_frame(
     metrics.last_frame_at = Some(now_wib.clone());
 
     let dt_fps = now_sec - metrics.last_fps_log_sec;
+    if dt_fps >= 3.0 && metrics.measured_fps <= 0.0 {
+        let delta_frames = metrics.frames_decoded.saturating_sub(metrics.last_fps_frames);
+        metrics.measured_fps = (delta_frames as f64) / dt_fps.max(0.1);
+    }
     if dt_fps >= 10.0 {
         let delta_frames = metrics.frames_decoded.saturating_sub(metrics.last_fps_frames);
         let eff_fps = (delta_frames as f64) / dt_fps.max(0.1);
+        metrics.measured_fps = eff_fps;
         tracing::info!(
             "Camera #{cam_id}: effective_fps={eff_fps:.2} (frames_decoded_10s={delta_frames}, total_decoded={}, detector={}, runtime={}, active_tracks={})",
             metrics.frames_decoded,
@@ -1168,7 +1556,7 @@ async fn process_camera_rgb_frame(
         .unwrap_or(8);
 
     let url = state.backend_url.read().await.clone();
-    let track_ttl = s_raw_now.vote_window_sec.max(2.5);
+    let track_ttl = env_f64("TRACKER_TTL_SEC").unwrap_or(1.0).clamp(0.6, 2.0);
 
     // Tier 1: Update & prediksi posisi ByteTrack tiap frame (~1-2ms) + flush tracklet yang keluar
     let (active_preds, exited_on_tick) = tracker.predict_and_expire(now_sec, Some(track_ttl));
@@ -1186,17 +1574,42 @@ async fn process_camera_rgb_frame(
             s_raw_now.capture_jpeg_quality,
             student_cooldown_sec,
             anon_cooldown_sec,
+            s_raw_now.vote_window_sec,
             metrics,
         )
         .await;
     }
 
+    let idle_heartbeat_sec = env_f64("SCRFD_IDLE_HEARTBEAT_SEC")
+        .unwrap_or(1.0)
+        .clamp(0.4, 5.0);
+    let cur_luma = compute_luma_grid_signature(rgb);
+    let motion_detected = metrics
+        .last_idle_luma
+        .as_ref()
+        .map(|prev| has_idle_motion(prev, &cur_luma))
+        .unwrap_or(true);
+    metrics.last_idle_luma = Some(cur_luma);
+
     let needs_roi_refine = active_preds.iter().any(|(_, _, refine)| *refine);
-    let run_scrfd =
-        active_preds.is_empty() || needs_roi_refine || (metrics.frame_seq % scrfd_interval == 0);
+    let discovery_due = if active_preds.is_empty() {
+        let static_to_motion = motion_detected && !metrics.was_idle_motion;
+        let interval_hit = motion_detected && (metrics.frame_seq % scrfd_interval == 0);
+        let heartbeat_due = (now_sec - metrics.last_discovery_sec) >= idle_heartbeat_sec;
+        metrics.was_idle_motion = motion_detected;
+        static_to_motion || interval_hit || heartbeat_due
+    } else {
+        metrics.was_idle_motion = true;
+        false
+    };
+
+    let run_scrfd = discovery_due
+        || (!active_preds.is_empty()
+            && (needs_roi_refine || (metrics.frame_seq % scrfd_interval == 0)));
 
     if !run_scrfd {
         flush_detection_stats_if_due(state, client, cam_id, now_sec, metrics).await;
+        flush_rejection_logs_if_due(state, client, now_sec, metrics).await;
         if now_sec - metrics.last_hb_sec >= 10.0 {
             metrics.last_hb_sec = now_sec;
             send_online_heartbeat(state, client, cam_id, fps, ingest_mode, metrics).await;
@@ -1206,23 +1619,61 @@ async fn process_camera_rgb_frame(
 
     let run_full_scan = active_preds.is_empty()
         || (!needs_roi_refine && discovery_interval > 0 && (metrics.frame_seq % discovery_interval == 0));
+    if run_full_scan {
+        metrics.last_discovery_sec = now_sec;
+    }
 
-    let active_rois: Vec<RoiRect> = if run_full_scan {
+    let roi_half_w = env_f32("SCRFD_ROI_HALF_W").unwrap_or(300.0).clamp(160.0, 640.0);
+    let roi_half_h = env_f32("SCRFD_ROI_HALF_H").unwrap_or(400.0).clamp(180.0, 720.0);
+
+    let active_rois: Vec<RoiTarget> = if run_full_scan {
         Vec::new()
     } else {
-        active_preds
+        let keepalive_step = scrfd_interval.max(1) * 2;
+        let mut prioritized: Vec<(u8, RoiTarget)> = active_preds
             .iter()
-            .filter_map(|(_, pred_box, _)| {
-                compute_roi_around_bbox(
+            .filter_map(|(tid, pred_box, refine)| {
+                let in_cd = tracker.is_in_student_cooldown(*tid, now_sec, student_cooldown_sec);
+                if in_cd && !*refine && (metrics.frame_seq % keepalive_step != 0) {
+                    return None;
+                }
+                let rect = compute_roi_around_bbox(
                     pred_box.as_array(),
                     rgb.width(),
                     rgb.height(),
-                    300.0,
-                    400.0,
-                )
+                    roi_half_w,
+                    roi_half_h,
+                )?;
+                let prio = if !in_cd && *refine {
+                    0
+                } else if !in_cd {
+                    1
+                } else {
+                    2
+                };
+                Some((
+                    prio,
+                    RoiTarget {
+                        rect,
+                        track_bbox: pred_box.as_array(),
+                        in_student_cooldown: in_cd,
+                    },
+                ))
             })
-            .collect()
+            .collect();
+        prioritized.sort_by_key(|(prio, _)| *prio);
+        prioritized.into_iter().take(6).map(|(_, t)| t).collect()
     };
+
+    if !run_full_scan && active_rois.is_empty() {
+        flush_detection_stats_if_due(state, client, cam_id, now_sec, metrics).await;
+        flush_rejection_logs_if_due(state, client, now_sec, metrics).await;
+        if now_sec - metrics.last_hb_sec >= 10.0 {
+            metrics.last_hb_sec = now_sec;
+            send_online_heartbeat(state, client, cam_id, fps, ingest_mode, metrics).await;
+        }
+        return;
+    }
 
     let analyze_res = state
         .pipeline_pool
@@ -1230,7 +1681,7 @@ async fn process_camera_rgb_frame(
         .await;
 
     let (faces, ran_roi_pass) = match analyze_res {
-        Ok((f, _, stats, ran_roi)) => {
+        Ok((f, _, stats, ran_roi, rejections)) => {
             metrics.raw_faces_seen += stats.total_raw;
             let dropped_here = stats.dropped_confidence
                 + stats.dropped_landmark
@@ -1240,6 +1691,7 @@ async fn process_camera_rgb_frame(
                 + stats.dropped_pose;
             metrics.dropped_filter += dropped_here;
             metrics.accumulate_gate_stats(&stats);
+            metrics.push_pipeline_rejections(now_sec, cam_id, &rejections);
 
             if stats.total_raw > 0 && f.is_empty() && now_sec - metrics.last_drop_log_sec >= 15.0 {
                 metrics.last_drop_log_sec = now_sec;
@@ -1263,6 +1715,7 @@ async fn process_camera_rgb_frame(
         Err(e) => {
             tracing::warn!("Camera #{cam_id}: face pipeline error: {e}");
             flush_detection_stats_if_due(state, client, cam_id, now_sec, metrics).await;
+            flush_rejection_logs_if_due(state, client, now_sec, metrics).await;
             if now_sec - metrics.last_hb_sec >= 10.0 {
                 metrics.last_hb_sec = now_sec;
                 send_online_heartbeat(state, client, cam_id, fps, ingest_mode, metrics).await;
@@ -1275,7 +1728,7 @@ async fn process_camera_rgb_frame(
         metrics.last_debug_png_sec = now_sec;
         let boxes_dbg: Vec<[f32; 4]> = faces.iter().map(|f| f.bbox).collect();
         let dir_dbg = state.debug_dir.clone();
-        let rgb_dbg = rgb.clone();
+        let rgb_dbg = Arc::clone(rgb);
         let ts_ms = (now_sec * 1000.0).round() as u64;
         tokio::task::spawn_blocking(move || {
             save_debug_detection_png(&dir_dbg, cam_id, ts_ms, &rgb_dbg, &boxes_dbg);
@@ -1284,6 +1737,7 @@ async fn process_camera_rgb_frame(
 
     if faces.is_empty() {
         flush_detection_stats_if_due(state, client, cam_id, now_sec, metrics).await;
+        flush_rejection_logs_if_due(state, client, now_sec, metrics).await;
         if now_sec - metrics.last_hb_sec >= 10.0 {
             metrics.last_hb_sec = now_sec;
             send_online_heartbeat(state, client, cam_id, fps, ingest_mode, metrics).await;
@@ -1297,6 +1751,7 @@ async fn process_camera_rgb_frame(
     let valid_faces = rank_largest_and_best_faces(faces, 0.40);
     if valid_faces.is_empty() {
         flush_detection_stats_if_due(state, client, cam_id, now_sec, metrics).await;
+        flush_rejection_logs_if_due(state, client, now_sec, metrics).await;
         if now_sec - metrics.last_hb_sec >= 10.0 {
             metrics.last_hb_sec = now_sec;
             send_online_heartbeat(state, client, cam_id, fps, ingest_mode, metrics).await;
@@ -1330,6 +1785,7 @@ async fn process_camera_rgb_frame(
             s_raw_now.capture_jpeg_quality,
             student_cooldown_sec,
             anon_cooldown_sec,
+            s_raw_now.vote_window_sec,
             metrics,
         )
         .await;
@@ -1338,6 +1794,7 @@ async fn process_camera_rgb_frame(
     // Full-frame discovery pass TIDAK BOLEH dipakai untuk face_h/IOI gate snapshot atau ArcFace
     if !ran_roi_pass {
         flush_detection_stats_if_due(state, client, cam_id, now_sec, metrics).await;
+        flush_rejection_logs_if_due(state, client, now_sec, metrics).await;
         if now_sec - metrics.last_hb_sec >= 10.0 {
             metrics.last_hb_sec = now_sec;
             send_online_heartbeat(state, client, cam_id, fps, ingest_mode, metrics).await;
@@ -1346,24 +1803,10 @@ async fn process_camera_rgb_frame(
     }
 
     vote_buf.clear_expired(now_sec, s_raw_now.vote_window_sec);
-    let gallery = state.gallery.read().await.clone();
+    let index_len = state.gallery_index.len();
 
     for (f, tid) in valid_faces.iter().zip(tids.into_iter()) {
         if !f.from_roi || f.embedding.len() != 512 {
-            continue;
-        }
-        if let Some(reason) = is_plausible_face(f.bbox, rgb.width(), rgb.height(), cfg.min_face_size)
-        {
-            if now_sec - metrics.last_drop_log_sec >= 15.0 {
-                metrics.last_drop_log_sec = now_sec;
-                let bbox_width = f.bbox[2] - f.bbox[0];
-                let bbox_height = f.bbox[3] - f.bbox[1];
-                let cy_normalized =
-                    ((f.bbox[1] + f.bbox[3]) * 0.5) / (rgb.height().max(1) as f32);
-                tracing::info!(
-                    "Camera #{cam_id}: ditolak ({reason}) - bbox {bbox_width:.0}x{bbox_height:.0}px, pos_y={cy_normalized:.2}"
-                );
-            }
             continue;
         }
 
@@ -1394,41 +1837,68 @@ async fn process_camera_rgb_frame(
             },
         );
 
-        let (adaptive_ok, rec_thresh, _) = resolve_adaptive_threshold(f.quality_score, &cfg);
+        let (adaptive_ok, rec_thresh, band_label) = resolve_adaptive_threshold(f.quality_score, &cfg);
         if !adaptive_ok {
+            metrics.push_rejection(
+                now_sec,
+                cam_id,
+                tid,
+                "MATCHING",
+                "ROI_320",
+                "adaptive_quality_too_low",
+                "Kualitas Kandidat Terlalu Rendah untuk Matching 1:N",
+                f.quality_score as f64,
+                0.50,
+                "<",
+                "score",
+                serde_json::json!({
+                    "track_id": tid,
+                    "quality": (f.quality_score * 1000.0).round() / 1000.0,
+                    "face_h_px": f.face_h_px.round(),
+                    "blur": (f.lap_var * 10.0).round() / 10.0,
+                    "band": band_label,
+                }),
+                format!(
+                    "Track #{tid}: quality {:.3} < 0.500 (band={band_label}), pencocokan 1:N dilewati.",
+                    f.quality_score
+                ),
+            );
             continue;
         }
 
-        let hnsw_candidates = state.gallery_index.search(&f.embedding, 5);
-        let hnsw_outcome: Option<MatchOutcome> =
-            if let Some(&(top1_id, top1_sim)) = hnsw_candidates.first() {
-                let top2_sim = hnsw_candidates.get(1).map(|&(_, s)| s).unwrap_or(0.0);
-                let margin = (top1_sim - top2_sim).max(0.0);
-                let passes_margin = gallery.len() <= 1
-                    || top2_sim <= 0.0
-                    || margin >= s_raw_now.match_margin_min;
-                if top1_sim >= rec_thresh && passes_margin {
-                    Some(MatchOutcome {
-                        best_id: Some(top1_id),
-                        best_similarity: top1_sim,
-                        second_similarity: top2_sim.max(0.0),
-                        margin,
-                        reject_reason: None,
-                    })
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-        let m = hnsw_outcome.unwrap_or_else(|| {
-            match_1_to_n(
-                &f.embedding,
-                &gallery,
+        let (m, gallery_non_empty) = if index_len > 0 {
+            let hnsw_candidates = state.gallery_index.search(&f.embedding, 5);
+            if let Some(outcome) = evaluate_hnsw_match(
+                &hnsw_candidates,
+                index_len,
                 rec_thresh,
                 s_raw_now.match_margin_min,
+            ) {
+                (outcome, true)
+            } else {
+                let gallery_guard = state.gallery.read().await;
+                (
+                    match_1_to_n(
+                        &f.embedding,
+                        &gallery_guard,
+                        rec_thresh,
+                        s_raw_now.match_margin_min,
+                    ),
+                    !gallery_guard.is_empty(),
+                )
+            }
+        } else {
+            let gallery_guard = state.gallery.read().await;
+            (
+                match_1_to_n(
+                    &f.embedding,
+                    &gallery_guard,
+                    rec_thresh,
+                    s_raw_now.match_margin_min,
+                ),
+                !gallery_guard.is_empty(),
             )
-        });
+        };
 
         tracing::debug!(
             "Camera #{}: ROI candidate tid={} h={:.0}px ioi={:.1}px q={:.3} gate_ok={} best_id={:?} sim={:.3}",
@@ -1442,10 +1912,96 @@ async fn process_camera_rgb_frame(
             m.best_similarity
         );
 
+        if m.best_id.is_none() && gallery_non_empty {
+            match m.reject_reason {
+                Some("below_threshold") => {
+                    metrics.push_rejection(
+                        now_sec,
+                        cam_id,
+                        tid,
+                        "MATCHING",
+                        "ROI_320",
+                        "match_below_threshold",
+                        "Cosine Similarity di Bawah Ambang Pengenalan",
+                        m.best_similarity as f64,
+                        rec_thresh as f64,
+                        "<",
+                        "cos",
+                        serde_json::json!({
+                            "track_id": tid,
+                            "top1_sim": (m.best_similarity * 1000.0).round() / 1000.0,
+                            "top2_sim": (m.second_similarity * 1000.0).round() / 1000.0,
+                            "margin": (m.margin * 1000.0).round() / 1000.0,
+                            "rec_thresh": (rec_thresh * 1000.0).round() / 1000.0,
+                            "quality": (f.quality_score * 1000.0).round() / 1000.0,
+                            "band": band_label,
+                        }),
+                        format!(
+                            "Track #{tid}: Top-1 cosine {:.3} < threshold efektif {:.3} (band={band_label}, q={:.3}).",
+                            m.best_similarity, rec_thresh, f.quality_score
+                        ),
+                    );
+                }
+                Some("ambiguous_margin") => {
+                    metrics.push_rejection(
+                        now_sec,
+                        cam_id,
+                        tid,
+                        "MATCHING",
+                        "ROI_320",
+                        "match_ambiguous_margin",
+                        "Margin Top-1 vs Top-2 Terlalu Rapat (Ambigu)",
+                        m.margin as f64,
+                        s_raw_now.match_margin_min as f64,
+                        "<",
+                        "cos",
+                        serde_json::json!({
+                            "track_id": tid,
+                            "top1_sim": (m.best_similarity * 1000.0).round() / 1000.0,
+                            "top2_sim": (m.second_similarity * 1000.0).round() / 1000.0,
+                            "margin": (m.margin * 1000.0).round() / 1000.0,
+                            "rec_thresh": (rec_thresh * 1000.0).round() / 1000.0,
+                            "quality": (f.quality_score * 1000.0).round() / 1000.0,
+                        }),
+                        format!(
+                            "Track #{tid}: selisih Top-1 ({:.3}) dan Top-2 ({:.3}) = {:.3} < margin minimal {:.3}.",
+                            m.best_similarity, m.second_similarity, m.margin, s_raw_now.match_margin_min
+                        ),
+                    );
+                }
+                _ => {}
+            }
+        }
+
         if let Some(sid) = m.best_id {
             if !tracker.can_dispatch_kind(tid, now_sec, true, student_cooldown_sec, anon_cooldown_sec)
             {
                 continue;
+            }
+            if m.best_similarity < s_raw_now.vote_threshold {
+                metrics.push_rejection(
+                    now_sec,
+                    cam_id,
+                    tid,
+                    "VOTING",
+                    "ROI_320",
+                    "vote_similarity_too_low",
+                    "Similarity di Bawah Ambang Konfirmasi Vote",
+                    m.best_similarity as f64,
+                    s_raw_now.vote_threshold as f64,
+                    "<",
+                    "cos",
+                    serde_json::json!({
+                        "track_id": tid,
+                        "student_id": sid,
+                        "top1_sim": (m.best_similarity * 1000.0).round() / 1000.0,
+                        "quality": (f.quality_score * 1000.0).round() / 1000.0,
+                    }),
+                    format!(
+                        "Track #{tid} (siswa #{sid}): cosine {:.3} < vote_threshold {:.3}.",
+                        m.best_similarity, s_raw_now.vote_threshold
+                    ),
+                );
             }
             let (confirmed, _) = vote_buf.record_and_evaluate(
                 tid,
@@ -1510,6 +2066,7 @@ async fn process_camera_rgb_frame(
     }
 
     flush_detection_stats_if_due(state, client, cam_id, now_sec, metrics).await;
+    flush_rejection_logs_if_due(state, client, now_sec, metrics).await;
     if now_sec - metrics.last_hb_sec >= 10.0 {
         metrics.last_hb_sec = now_sec;
         send_online_heartbeat(state, client, cam_id, fps, ingest_mode, metrics).await;
@@ -1561,7 +2118,7 @@ async fn run_rtsp_camera_worker(
             "retina_h264"
         };
 
-        let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<RgbImage>(2);
+        let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<Arc<RgbImage>>(2);
         let mut producer_stop = stop_rx.clone();
         let rtsp_url_clone = cam.rtsp_url.clone();
         let producer_handle = tokio::spawn(async move {
@@ -1790,6 +2347,7 @@ fn resolve_blazeface_detector_config(
     (primary_path, requested_full_range, None)
 }
 
+#[allow(dead_code)]
 fn is_plausible_face(
     bbox: [f32; 4],
     _frame_w: u32,
@@ -1879,6 +2437,44 @@ mod tests {
             Some("too_large")
         );
     }
+
+    #[test]
+    fn test_hnsw_match_evaluates_thresholds_and_margin_without_gallery_clone() {
+        let m_ok = evaluate_hnsw_match(&[(10, 0.72), (11, 0.58)], 250, 0.60, 0.09).unwrap();
+        assert_eq!(m_ok.best_id, Some(10));
+        assert_eq!(m_ok.reject_reason, None);
+
+        let m_low = evaluate_hnsw_match(&[(10, 0.55), (11, 0.40)], 250, 0.60, 0.09).unwrap();
+        assert_eq!(m_low.best_id, None);
+        assert_eq!(m_low.reject_reason, Some("below_threshold"));
+
+        let m_amb = evaluate_hnsw_match(&[(10, 0.68), (11, 0.64)], 250, 0.60, 0.09).unwrap();
+        assert_eq!(m_amb.best_id, None);
+        assert_eq!(m_amb.reject_reason, Some("ambiguous_margin"));
+
+        let m_empty = evaluate_hnsw_match(&[], 0, 0.60, 0.09).unwrap();
+        assert_eq!(m_empty.best_id, None);
+        assert_eq!(m_empty.reject_reason, None);
+
+        assert!(evaluate_hnsw_match(&[], 50, 0.60, 0.09).is_none());
+    }
+
+    #[test]
+    fn test_idle_luma_grid_distinguishes_static_scene_vs_localized_walk() {
+        let base = RgbImage::from_pixel(640, 360, Rgb([90, 95, 100]));
+        let slightly_noisy = RgbImage::from_pixel(640, 360, Rgb([91, 96, 101]));
+        let mut with_person = base.clone();
+        for y in 60..240 {
+            for x in 240..360 {
+                with_person.put_pixel(x, y, Rgb([195, 175, 165]));
+            }
+        }
+        let g_base = compute_luma_grid_signature(&base);
+        let g_noise = compute_luma_grid_signature(&slightly_noisy);
+        let g_walk = compute_luma_grid_signature(&with_person);
+        assert!(!has_idle_motion(&g_base, &g_noise));
+        assert!(has_idle_motion(&g_base, &g_walk));
+    }
 }
 
 #[tokio::main]
@@ -1922,10 +2518,16 @@ async fn main() -> anyhow::Result<()> {
     });
     let face_port = std::env::var("FACE_PORT").unwrap_or_else(|_| "8001".into());
 
+    let phys_cores = num_cpus::get_physical().max(1);
     let pool_size = std::env::var("FACE_PIPELINE_POOL_SIZE")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or_else(|| num_cpus::get_physical().saturating_sub(1).clamp(1, 4))
+        .unwrap_or_else(|| phys_cores.saturating_sub(1).clamp(1, 3))
+        .max(1);
+    let intra_threads = std::env::var("FACE_INTRA_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or_else(|| (phys_cores / pool_size).clamp(2, 4))
         .max(1);
     let mut pipelines = Vec::with_capacity(pool_size);
     for _ in 0..pool_size {
@@ -1934,7 +2536,7 @@ async fn main() -> anyhow::Result<()> {
             &det_path,
             &lmk_path,
             &arc_path,
-            4,
+            intra_threads,
             full_range,
         )?);
     }
@@ -1945,8 +2547,10 @@ async fn main() -> anyhow::Result<()> {
     apply_backend_settings_env_overrides(&mut default_settings);
     let default_quality = QualityConfig::from(&default_settings);
     tracing::info!(
-        "face-service-rs v4 config: pool={}, runtime={}, min_track={:.0}px, min_snap={:.0}px, ioi_min={:.0}px, vote_win={:.1}s, jpeg={}",
+        "face-service-rs v4 config: cores={}, pool={}, intra_threads={}, runtime={}, min_track={:.0}px, min_snap={:.0}px, ioi_min={:.0}px, vote_win={:.1}s, jpeg={}",
+        phys_cores,
         pool_size,
+        intra_threads,
         detector_runtime,
         default_settings.min_face_size_tracking_px,
         default_settings.min_face_size_snapshot_px,
