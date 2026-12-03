@@ -3,6 +3,18 @@ use image::{imageops::FilterType, RgbImage};
 use ndarray::Array4;
 use ort::{session::Session, value::Tensor};
 
+#[derive(Debug, Clone)]
+pub struct LandmarkerOutput {
+    pub lm5: [[f32; 2]; 5],
+    pub ioi_px: f32,
+}
+
+/// Menghitung Inter-Ocular Distance / Inter-Ocular Interval (IOI) dalam piksel
+/// dari pusat mata kiri dan pusat mata kanan.
+pub fn compute_ioi_px(lm5: &[[f32; 2]; 5]) -> f32 {
+    (lm5[1][0] - lm5[0][0]).hypot(lm5[1][1] - lm5[0][1])
+}
+
 /// MediaPipe Face Landmark 192x192 ONNX extractor + verifikasi face presence & geometri wajah
 pub struct MediaPipeLandmarker {
     session: Option<Session>,
@@ -31,9 +43,6 @@ impl MediaPipeLandmarker {
         self.session.is_some()
     }
 
-    /// Mengambil 5 landmark presisi:
-    /// [left_eye, right_eye, nose_tip, left_mouth_corner(61), right_mouth_corner(291)]
-    /// Sekaligus memvalidasi face-presence score agar kepala belakang / bahu / objek non-wajah ditolak.
     pub fn extract_5_landmarks(
         &mut self,
         img: &RgbImage,
@@ -41,13 +50,29 @@ impl MediaPipeLandmarker {
         detector_kps5: Option<&[[f32; 2]; 5]>,
         blazeface_kps6: Option<&[[f32; 2]; 6]>,
     ) -> Result<[[f32; 2]; 5]> {
+        Ok(self
+            .extract_5_landmarks_with_ioi(img, bbox, detector_kps5, blazeface_kps6)?
+            .lm5)
+    }
+
+    /// Mengambil 5 landmark presisi + IOI (Inter-Ocular Distance dalam piksel frame):
+    /// [left_eye, right_eye, nose_tip, left_mouth_corner(61), right_mouth_corner(291)]
+    /// Sekaligus memvalidasi face-presence score agar kepala belakang / bahu / objek non-wajah ditolak.
+    pub fn extract_5_landmarks_with_ioi(
+        &mut self,
+        img: &RgbImage,
+        bbox: [f32; 4],
+        detector_kps5: Option<&[[f32; 2]; 5]>,
+        blazeface_kps6: Option<&[[f32; 2]; 6]>,
+    ) -> Result<LandmarkerOutput> {
         let Some(session) = &mut self.session else {
             let fallback = fallback_5_landmarks(detector_kps5, blazeface_kps6)
                 .ok_or_else(|| anyhow!("Tidak ada landmark detektor yang tersedia"))?;
             if !are_5_landmarks_valid(&fallback, bbox) {
                 return Err(anyhow!("Geometri 5 landmark detektor tidak valid"));
             }
-            return Ok(fallback);
+            let ioi_px = compute_ioi_px(&fallback);
+            return Ok(LandmarkerOutput { lm5: fallback, ioi_px });
         };
 
         let bw = (bbox[2] - bbox[0]).max(1.0);
@@ -78,7 +103,6 @@ impl MediaPipeLandmarker {
         let tensor = Tensor::from_array(input)?;
         let outputs = session.run(ort::inputs![tensor])?;
 
-        // Cari tensor landmarks (>= 468*3) DAN tensor face-presence score logit (len 1..4)
         let mut lm_data_vec: Option<Vec<f32>> = None;
         let mut score_logit: Option<f32> = None;
         for i in 0..outputs.len() {
@@ -91,9 +115,6 @@ impl MediaPipeLandmarker {
             }
         }
 
-        // MediaPipe FaceMesh mengembalikan raw logit (wajah jelas ~ 10..40, belakang kepala/non-wajah < 0).
-        // Tolak keras jika probabilitas keberadaan wajah sangat rendah (< 0.25 -> kepala belakang/objek non-wajah).
-        // Jika borderline (0.25..0.55) pada CCTV jarak jauh/miring, izinkan fallback ke 5-keypoint SCRFD bila geometrinya valid.
         if let Some(logit) = score_logit {
             let prob = 1.0 / (1.0 + (-logit.clamp(-50.0, 50.0)).exp());
             if prob < 0.25 {
@@ -104,7 +125,10 @@ impl MediaPipeLandmarker {
             if prob < 0.55 {
                 if let Some(kps5) = detector_kps5 {
                     if are_5_landmarks_valid(kps5, bbox) {
-                        return Ok(*kps5);
+                        return Ok(LandmarkerOutput {
+                            lm5: *kps5,
+                            ioi_px: compute_ioi_px(kps5),
+                        });
                     }
                 }
                 return Err(anyhow!(
@@ -116,7 +140,10 @@ impl MediaPipeLandmarker {
         let Some(lm_data) = lm_data_vec else {
             if let Some(kps5) = detector_kps5 {
                 if are_5_landmarks_valid(kps5, bbox) {
-                    return Ok(*kps5);
+                    return Ok(LandmarkerOutput {
+                        lm5: *kps5,
+                        ioi_px: compute_ioi_px(kps5),
+                    });
                 }
             }
             return Err(anyhow!("Output landmark FaceMesh tidak ditemukan"));
@@ -150,17 +177,19 @@ impl MediaPipeLandmarker {
 
         let lm5 = [left_eye, right_eye, nose_tip, mouth_left, mouth_right];
         if !are_5_landmarks_valid(&lm5, bbox) {
-            // Jika SCRFD 5-keypoint sudah akurat dan FaceMesh menyimpang karena margin ROI,
-            // hanya izinkan 5-keypoint SCRFD bila geometrinya valid
             if let Some(kps5) = detector_kps5 {
                 if are_5_landmarks_valid(kps5, bbox) {
-                    return Ok(*kps5);
+                    return Ok(LandmarkerOutput {
+                        lm5: *kps5,
+                        ioi_px: compute_ioi_px(kps5),
+                    });
                 }
             }
             return Err(anyhow!("Geometri 5 landmark wajah tidak proporsional"));
         }
 
-        Ok(lm5)
+        let ioi_px = compute_ioi_px(&lm5);
+        Ok(LandmarkerOutput { lm5, ioi_px })
     }
 }
 
@@ -174,8 +203,6 @@ fn fallback_5_landmarks(
     blazeface_kps6.map(blazeface_kps6_to_arcface5)
 }
 
-/// Validasi geometri wajah manusia: mata kiri/kanan terpisah wajar, hidung di tengah-bawah mata,
-/// dan mulut berada di bawah hidung di dalam bounding box.
 pub fn are_5_landmarks_valid(lm5: &[[f32; 2]; 5], bbox: [f32; 4]) -> bool {
     let bw = (bbox[2] - bbox[0]).max(1.0);
     let bh = (bbox[3] - bbox[1]).max(1.0);
@@ -217,7 +244,6 @@ pub fn are_5_landmarks_valid(lm5: &[[f32; 2]; 5], bbox: [f32; 4]) -> bool {
         return false;
     }
 
-    // Hidung harus berada di bawah garis mata dan di atas garis mulut
     if nose[1] < eye_cy - 0.20 * inter_eye || nose[1] > mouth_cy + 0.20 * inter_eye {
         return false;
     }
@@ -225,7 +251,6 @@ pub fn are_5_landmarks_valid(lm5: &[[f32; 2]; 5], bbox: [f32; 4]) -> bool {
     true
 }
 
-/// Konversi 6 keypoint BlazeFace -> 5 titik ArcFace (estimasi sudut bibir dari vektor antar-mata)
 pub fn blazeface_kps6_to_arcface5(kps6: &[[f32; 2]; 6]) -> [[f32; 2]; 5] {
     let eye_left = if kps6[0][0] <= kps6[1][0] { kps6[0] } else { kps6[1] };
     let eye_right = if kps6[0][0] <= kps6[1][0] { kps6[1] } else { kps6[0] };
@@ -245,7 +270,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_blazeface_kps6_fallback_produces_valid_5_landmarks() {
+    fn test_blazeface_kps6_fallback_produces_valid_5_landmarks_and_ioi() {
         let bbox = [60.0, 70.0, 200.0, 230.0];
         let kps6 = [
             [100.0, 120.0],
@@ -258,12 +283,12 @@ mod tests {
         let lm5 = blazeface_kps6_to_arcface5(&kps6);
         assert!(are_5_landmarks_valid(&lm5, bbox));
         assert!(lm5[3][0] < lm5[4][0]);
+        assert!((compute_ioi_px(&lm5) - 60.0).abs() < 1e-4);
     }
 
     #[test]
     fn test_are_5_landmarks_valid_rejects_collapsed_or_inverted_geometry() {
         let bbox = [0.0, 0.0, 200.0, 240.0];
-        // Mata terlalu rapat / kolaps pada rambut
         let bad = [
             [99.0, 80.0],
             [102.0, 80.0],

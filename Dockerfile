@@ -58,6 +58,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
     RUST_BACKEND_PORT=80 \
     RUST_LOG=absensi_backend_rs=info \
     DATA_DIR=/app/data \
+    DATA_MAX_BYTES_GB=20 \
+    OV_CACHE_DIR=/app/data/ov_cache \
     WA_STORAGE_DIR=/app/storage \
     STATIC_DIST_DIR=/app/dist \
     INTERNAL_TOKEN_FILE=/app/storage/secrets/internal_token \
@@ -82,11 +84,23 @@ WORKDIR /app
 # Runtime libraries, FFmpeg, Supervisor, dan tools jaringan/internet (ping, dig/nslookup, curl, ca-certificates)
 RUN apt-get update && apt-get install -y --no-install-recommends \
       libgomp1 libstdc++6 supervisor curl openssl ca-certificates tzdata \
-      ffmpeg iputils-ping dnsutils unzip \
+      ffmpeg iputils-ping dnsutils unzip gnupg \
     && rm -rf /var/lib/apt/lists/*
 
+# Opsional Intel OpenVINO CPU runtime (x86_64): mempercepat SCRFD via dlopen; fallback otomatis ke ONNXRuntime bila tidak tersedia
+RUN ARCH="$(uname -m)"; \
+    if [ "$ARCH" = "x86_64" ] || [ "$ARCH" = "amd64" ]; then \
+      (curl -fsSL https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB \
+        | gpg --dearmor -o /usr/share/keyrings/openvino-archive-keyring.gpg \
+      && echo "deb [signed-by=/usr/share/keyrings/openvino-archive-keyring.gpg] https://apt.repos.intel.com/openvino/2024 ubuntu22 main" \
+        > /etc/apt/sources.list.d/intel-openvino-2024.list \
+      && apt-get update \
+      && apt-get install -y --no-install-recommends openvino-libraries-dev \
+      && rm -rf /var/lib/apt/lists/*) || echo "WARN: OpenVINO runtime tidak terpasang, menggunakan ONNXRuntime fallback"; \
+    fi
+
 RUN mkdir -p /app/models/mediapipe_arcface /app/models/piper /app/bin \
-    /app/data/snapshots /app/data/tts_cache /app/data/backups \
+    /app/data/snapshots /app/data/.trash /app/data/ov_cache /app/data/tts_cache /app/data/backups \
     /app/storage/secrets /app/storage/wa_auth /app/storage/debug /var/log/supervisor
 
 # Standalone Baileys WA Web Sidecar dependencies

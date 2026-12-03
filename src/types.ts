@@ -280,10 +280,14 @@ export interface SettingsMap {
   threshold_high_quality?: number;
   threshold_mid_quality?: number;
   min_face_size: number;
+  min_face_size_tracking_px?: number;
+  min_face_size_snapshot_px?: number;
   max_face_size?: number;
   blur_threshold?: number;
   max_yaw_deg?: number;
   max_pitch_deg?: number;
+  max_roll_deg?: number;
+  ioi_min_px?: number;
   debug_detection?: boolean;
   min_snapshot_quality: number;
   capture_max_width: number;
@@ -356,8 +360,13 @@ export interface StorageBreakdown {
   backups_bytes: number;
   tts_cache_bytes: number;
   logs_bytes: number;
+  trash_bytes?: number;
   other_bytes: number;
   total_bytes: number;
+  limit_bytes?: number;
+  usage_pct?: number;
+  disk_alert_80?: boolean;
+  snapshots_paused_90?: boolean;
   rows: {
     attendance_logs: number;
     wa_queue: number;

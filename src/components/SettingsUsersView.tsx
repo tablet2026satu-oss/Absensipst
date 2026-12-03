@@ -259,7 +259,7 @@ export const SettingsUsersView: React.FC<SettingsUsersViewProps> = ({
 
       <section className="bg-white border border-slate-200 rounded-lg p-5">
         <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
-          <h2 className="text-sm font-semibold text-slate-900">Pengaturan Threshold AI (Kualitas 70% &amp; Kesamaan 70%), Backup &amp; Audio Gerbang</h2>
+          <h2 className="text-sm font-semibold text-slate-900">Pengaturan Threshold AI, Snapshot Gate, Cluster &amp; Audio Gerbang</h2>
           {dirtySettings && (
             <span className="text-[11px] font-medium text-amber-800 bg-amber-50 border border-amber-200 px-2.5 py-0.5 rounded">
               Ada perubahan belum disimpan
@@ -271,23 +271,40 @@ export const SettingsUsersView: React.FC<SettingsUsersViewProps> = ({
             e.preventDefault();
             setSavingSettings(true);
             try {
+              const normalizedTrackMin = normalizeMinFaceSize(form.min_face_size_tracking_px ?? form.min_face_size ?? 95);
+              const rawMaxFace = form.max_face_size === undefined || form.max_face_size === null ? 320 : Number(form.max_face_size);
+              const normalizedMaxFace = normalizeMaxFaceSize(rawMaxFace, normalizedTrackMin);
+              const rawSnapMin = Number(form.min_face_size_snapshot_px ?? 110) || 110;
+              const normalizedSnapMin = Math.max(normalizedTrackMin, Math.min(1024, Math.round(rawSnapMin)));
+              const rawVoteWin = Number(form.vote_window_sec ?? 2.5);
+              const normalizedVoteWin = Math.max(
+                1,
+                Math.min(60, Math.round((Number.isFinite(rawVoteWin) && rawVoteWin > 0 ? rawVoteWin : 2.5) * 10) / 10)
+              );
               const normalizedForm: SettingsMap = {
                 ...form,
-                threshold_confidence: Math.max(0.35, Math.min(0.99, Number(form.threshold_confidence) || 0.60)),
-                match_margin_min: Math.max(0.0, Math.min(0.5, Number(form.match_margin_min ?? 0.08))),
-                vote_threshold: Math.max(0.3, Math.min(0.95, Number(form.vote_threshold ?? 0.65) || 0.65)),
-                vote_window_sec: Math.max(2, Math.min(60, Math.round(Number(form.vote_window_sec ?? 10) || 10))),
+                threshold_confidence: Math.max(0.35, Math.min(0.99, Number(form.threshold_confidence) || 0.58)),
+                threshold_recognition: Math.max(0.2, Math.min(0.99, Number(form.threshold_recognition) || 0.60)),
+                threshold_clustering: Math.max(0.2, Math.min(0.99, Number(form.threshold_clustering) || 0.60)),
+                match_margin_min: Math.max(0.0, Math.min(0.5, Number(form.match_margin_min ?? 0.09))),
+                vote_threshold: Math.max(0.3, Math.min(0.95, Number(form.vote_threshold ?? 0.55) || 0.55)),
+                vote_window_sec: normalizedVoteWin,
                 adaptive_threshold_enabled: form.adaptive_threshold_enabled !== false,
                 auto_reembed_enabled: form.auto_reembed_enabled !== false,
-                threshold_high_quality: Math.max(0.4, Math.min(0.95, Number(form.threshold_high_quality ?? 0.60) || 0.60)),
-                threshold_mid_quality: Math.max(0.4, Math.min(0.99, Number(form.threshold_mid_quality ?? 0.75) || 0.75)),
-                blur_threshold: Math.max(10, Math.min(2000, Math.round(Number(form.blur_threshold) || 100))),
-                max_yaw_deg: Math.max(5, Math.min(65, Math.round(Number(form.max_yaw_deg) || 30))),
-                max_pitch_deg: Math.max(5, Math.min(65, Math.round(Number(form.max_pitch_deg) || 25))),
+                threshold_high_quality: Math.max(0.4, Math.min(0.95, Number(form.threshold_high_quality ?? 0.55) || 0.55)),
+                threshold_mid_quality: Math.max(0.4, Math.min(0.99, Number(form.threshold_mid_quality ?? 0.62) || 0.62)),
+                face_maintenance_target: Math.max(0.5, Math.min(0.99, Number(form.face_maintenance_target ?? 0.70) || 0.70)),
+                blur_threshold: Math.max(10, Math.min(2000, Math.round(Number(form.blur_threshold) || 85))),
+                max_yaw_deg: Math.max(5, Math.min(65, Math.round(Number(form.max_yaw_deg) || 25))),
+                max_pitch_deg: Math.max(5, Math.min(65, Math.round(Number(form.max_pitch_deg) || 20))),
+                max_roll_deg: Math.max(5, Math.min(45, Math.round(Number(form.max_roll_deg ?? 15) || 15))),
+                ioi_min_px: Math.max(12, Math.min(200, Math.round(Number(form.ioi_min_px ?? 30) || 30))),
                 debug_detection: Boolean(form.debug_detection),
-                min_snapshot_quality: Math.max(0.7, Math.min(0.99, Number(form.min_snapshot_quality) || 0.7)),
-                min_face_size: normalizeMinFaceSize(form.min_face_size),
-                max_face_size: normalizeMaxFaceSize(form.max_face_size ?? 0, normalizeMinFaceSize(form.min_face_size)),
+                min_snapshot_quality: Math.max(0.7, Math.min(0.99, Number(form.min_snapshot_quality) || 0.75)),
+                min_face_size: normalizedTrackMin,
+                min_face_size_tracking_px: normalizedTrackMin,
+                min_face_size_snapshot_px: normalizedSnapMin,
+                max_face_size: normalizedMaxFace,
                 capture_max_width: normalizeCaptureMaxWidth(form.capture_max_width ?? 1920),
                 capture_jpeg_quality: Math.max(50, Math.min(98, Math.round(Number(form.capture_jpeg_quality) || 92))),
               };
@@ -325,25 +342,40 @@ export const SettingsUsersView: React.FC<SettingsUsersViewProps> = ({
 
           <div className="field-group">
             <label htmlFor="set-min-face" className="block text-xs text-slate-600 mb-1">
-              Ukuran Wajah Minimal Global (px)
+              Ukuran Wajah Tracking Min (px, Default 95)
             </label>
             <input
               id="set-min-face"
               type="number"
               min="16"
               max="4096"
-              value={form.min_face_size}
-              onChange={(e) => updateForm('min_face_size', Number(e.target.value))}
+              value={form.min_face_size_tracking_px ?? form.min_face_size ?? 95}
+              onChange={(e) => {
+                const next = Number(e.target.value);
+                setDirtySettings(true);
+                setForm((prev) => ({
+                  ...prev,
+                  min_face_size: next,
+                  min_face_size_tracking_px: next,
+                }));
+              }}
               className="w-full border border-slate-300 rounded px-2.5 py-1.5 text-xs font-mono"
             />
             <div className="flex flex-wrap gap-1 mt-1.5">
-              {[120, 160, 220, 320, 400, 480].map((px) => (
+              {[95, 110, 140, 180, 240, 320].map((px) => (
                 <button
                   key={`global-min-${px}`}
                   type="button"
-                  onClick={() => updateForm('min_face_size', px)}
+                  onClick={() => {
+                    setDirtySettings(true);
+                    setForm((prev) => ({
+                      ...prev,
+                      min_face_size: px,
+                      min_face_size_tracking_px: px,
+                    }));
+                  }}
                   className={`px-2 py-0.5 text-[11px] font-mono rounded border ${
-                    form.min_face_size === px
+                    (form.min_face_size_tracking_px ?? form.min_face_size) === px
                       ? 'bg-emerald-700 text-white border-emerald-700'
                       : 'bg-slate-50 text-slate-700 border-slate-300 hover:bg-slate-100'
                   }`}
@@ -353,13 +385,13 @@ export const SettingsUsersView: React.FC<SettingsUsersViewProps> = ({
               ))}
             </div>
             <div className="text-[11px] text-slate-500 mt-1">
-              Gerbang jarak 2–4m CCTV 1080p disarankan 120–160 px; jarak dekat (&lt;1m) gunakan 320+ px.
+              Default gerbang 1080p: tracking mulai 95 px, gate snapshot ROI minimal 110 px.
             </div>
             {(() => {
               const previewCal = computeCalibratedMinFacePx({
                 cameraResolution: '1920x1080',
-                globalMinFaceSize: form.min_face_size,
-                globalMaxFaceSize: form.max_face_size ?? 0,
+                globalMinFaceSize: form.min_face_size_tracking_px ?? form.min_face_size ?? 95,
+                globalMaxFaceSize: form.max_face_size ?? 320,
                 globalCaptureMaxWidth: form.capture_max_width ?? 1920,
               });
               return (
@@ -435,22 +467,22 @@ export const SettingsUsersView: React.FC<SettingsUsersViewProps> = ({
           </div>
 
           <div>
-            <label htmlFor="set-thresh-rec" className="block text-xs text-slate-600 mb-1">Kesamaan Wajah 1:N (Default 0.70 = 70%)</label>
-            <input id="set-thresh-rec" type="number" step="0.01" min="0.2" max="0.99" value={form.threshold_recognition} onChange={(e) => updateForm('threshold_recognition', Number(e.target.value))} className="w-full border border-slate-300 rounded px-2.5 py-1.5 text-xs font-mono" />
+            <label htmlFor="set-thresh-rec" className="block text-xs text-slate-600 mb-1">Kesamaan Wajah 1:N (Default 0.60)</label>
+            <input id="set-thresh-rec" type="number" step="0.01" min="0.2" max="0.99" value={form.threshold_recognition ?? 0.60} onChange={(e) => updateForm('threshold_recognition', Number(e.target.value))} className="w-full border border-slate-300 rounded px-2.5 py-1.5 text-xs font-mono" />
           </div>
 
           <div>
-            <label htmlFor="min-snapshot-quality" className="block text-xs text-slate-600 mb-1">Kualitas Foto Minimal (Min 0.70 = 70%)</label>
+            <label htmlFor="min-snapshot-quality" className="block text-xs text-slate-600 mb-1">Kualitas Snapshot Minimal (Default 0.75)</label>
             <input
               id="min-snapshot-quality"
               type="number"
               step="0.01"
               min="0.70"
               max="0.99"
-              value={form.min_snapshot_quality ?? 0.70}
+              value={form.min_snapshot_quality ?? 0.75}
               onChange={(e) => updateForm('min_snapshot_quality', Number(e.target.value))}
               onBlur={() =>
-                updateForm('min_snapshot_quality', Math.max(0.7, Math.min(0.99, Number(form.min_snapshot_quality) || 0.7)))
+                updateForm('min_snapshot_quality', Math.max(0.7, Math.min(0.99, Number(form.min_snapshot_quality) || 0.75)))
               }
               className="w-full border border-slate-300 rounded px-2.5 py-1.5 text-xs font-mono"
             />
@@ -482,114 +514,155 @@ export const SettingsUsersView: React.FC<SettingsUsersViewProps> = ({
             </summary>
             <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
               <div className="field-group">
+                <label htmlFor="set-min-face-snapshot" className="block text-xs text-slate-600 mb-1">
+                  Tinggi Wajah Snapshot ROI Min (px, Default 110)
+                </label>
+                <input
+                  id="set-min-face-snapshot"
+                  type="number"
+                  min="40"
+                  max="1024"
+                  value={form.min_face_size_snapshot_px ?? 110}
+                  onChange={(e) => updateForm('min_face_size_snapshot_px', Number(e.target.value))}
+                  className="w-full border border-slate-300 rounded px-2.5 py-1.5 text-xs font-mono bg-white"
+                />
+                <div className="text-[11px] text-slate-500 mt-1">
+                  Diukur khusus dari ROI pass SCRFD 320, bukan full-frame pass.
+                </div>
+              </div>
+              <div className="field-group">
                 <label htmlFor="set-max-face" className="block text-xs text-slate-600 mb-1">
-                  Bounding Wajah Maksimal Global (px, 0 = Bebas)
+                  Bounding Wajah Maksimal Global (px, Default 320)
                 </label>
                 <input
                   id="set-max-face"
                   type="number"
                   min="0"
                   max="4096"
-                  value={form.max_face_size ?? 0}
+                  value={form.max_face_size ?? 320}
                   onChange={(e) => updateForm('max_face_size', Number(e.target.value))}
                   className="w-full border border-slate-300 rounded px-2.5 py-1.5 text-xs font-mono bg-white"
                 />
                 <div className="text-[11px] text-slate-500 mt-1">
-                  {(form.max_face_size ?? 0) > 0
-                    ? `Hanya capture wajah ${normalizeMinFaceSize(form.min_face_size)}–${normalizeMaxFaceSize(form.max_face_size, form.min_face_size)} px.`
+                  {(form.max_face_size ?? 320) > 0
+                    ? `Hanya proses wajah ${normalizeMinFaceSize(form.min_face_size_tracking_px ?? form.min_face_size)}–${normalizeMaxFaceSize(form.max_face_size ?? 320, form.min_face_size)} px.`
                     : '0 = Bebas (ambil wajah terbesar & terbaik tanpa batas atas).'}
                 </div>
               </div>
               <div>
-                <label htmlFor="set-thresh-conf" className="block text-xs text-slate-600 mb-1">Confidence Deteksi Min (Default 0.60)</label>
-                <input id="set-thresh-conf" type="number" step="0.01" min="0.35" max="0.99" value={form.threshold_confidence} onChange={(e) => updateForm('threshold_confidence', Number(e.target.value))} className="w-full border border-slate-300 rounded px-2.5 py-1.5 text-xs font-mono bg-white" />
+                <label htmlFor="set-ioi-min" className="block text-xs text-slate-600 mb-1">Jarak Antarmata / IOI Snapshot Min (px, Default 30)</label>
+                <input
+                  id="set-ioi-min"
+                  type="number"
+                  min="12"
+                  max="200"
+                  value={form.ioi_min_px ?? 30}
+                  onChange={(e) => updateForm('ioi_min_px', Number(e.target.value))}
+                  className="w-full border border-slate-300 rounded px-2.5 py-1.5 text-xs font-mono bg-white"
+                />
               </div>
               <div>
-                <label htmlFor="set-match-margin" className="block text-xs text-slate-600 mb-1">Margin Top-1 vs Top-2 Min (Default 0.08)</label>
-                <input id="set-match-margin" type="number" step="0.01" min="0" max="0.5" value={form.match_margin_min ?? 0.08} onChange={(e) => updateForm('match_margin_min', Number(e.target.value))} className="w-full border border-slate-300 rounded px-2.5 py-1.5 text-xs font-mono bg-white" />
+                <label htmlFor="set-thresh-conf" className="block text-xs text-slate-600 mb-1">Confidence Deteksi Min (Default 0.58)</label>
+                <input id="set-thresh-conf" type="number" step="0.01" min="0.35" max="0.99" value={form.threshold_confidence ?? 0.58} onChange={(e) => updateForm('threshold_confidence', Number(e.target.value))} className="w-full border border-slate-300 rounded px-2.5 py-1.5 text-xs font-mono bg-white" />
               </div>
               <div>
-                <label htmlFor="set-vote-threshold" className="block text-xs text-slate-600 mb-1">Vote Similarity Min Multi-Frame (Default 0.65)</label>
-                <input id="set-vote-threshold" type="number" step="0.01" min="0.3" max="0.95" value={form.vote_threshold ?? 0.65} onChange={(e) => updateForm('vote_threshold', Number(e.target.value))} className="w-full border border-slate-300 rounded px-2.5 py-1.5 text-xs font-mono bg-white" />
+                <label htmlFor="set-match-margin" className="block text-xs text-slate-600 mb-1">Margin Top-1 vs Top-2 Min (Default 0.09)</label>
+                <input id="set-match-margin" type="number" step="0.01" min="0" max="0.5" value={form.match_margin_min ?? 0.09} onChange={(e) => updateForm('match_margin_min', Number(e.target.value))} className="w-full border border-slate-300 rounded px-2.5 py-1.5 text-xs font-mono bg-white" />
               </div>
               <div>
-                <label htmlFor="set-vote-window" className="block text-xs text-slate-600 mb-1">Jendela Multi-Frame Voting (Detik, Default 10)</label>
-                <input id="set-vote-window" type="number" min="2" max="60" value={form.vote_window_sec ?? 10} onChange={(e) => updateForm('vote_window_sec', Number(e.target.value))} className="w-full border border-slate-300 rounded px-2.5 py-1.5 text-xs font-mono bg-white" />
+                <label htmlFor="set-vote-threshold" className="block text-xs text-slate-600 mb-1">Vote Similarity Min Multi-Frame (Default 0.55)</label>
+                <input id="set-vote-threshold" type="number" step="0.01" min="0.3" max="0.95" value={form.vote_threshold ?? 0.55} onChange={(e) => updateForm('vote_threshold', Number(e.target.value))} className="w-full border border-slate-300 rounded px-2.5 py-1.5 text-xs font-mono bg-white" />
               </div>
               <div>
-                <label htmlFor="set-thresh-high-q" className="block text-xs text-slate-600 mb-1">Threshold Adaptif Kualitas Tinggi (q &ge; 0.85)</label>
-                <input id="set-thresh-high-q" type="number" step="0.01" min="0.4" max="0.95" value={form.threshold_high_quality ?? 0.60} onChange={(e) => updateForm('threshold_high_quality', Number(e.target.value))} className="w-full border border-slate-300 rounded px-2.5 py-1.5 text-xs font-mono bg-white" />
+                <label htmlFor="set-vote-window" className="block text-xs text-slate-600 mb-1">Jendela Multi-Frame Voting (Detik, Default 2.5)</label>
+                <input id="set-vote-window" type="number" step="0.1" min="1" max="60" value={form.vote_window_sec ?? 2.5} onChange={(e) => updateForm('vote_window_sec', Number(e.target.value))} className="w-full border border-slate-300 rounded px-2.5 py-1.5 text-xs font-mono bg-white" />
               </div>
               <div>
-                <label htmlFor="set-thresh-mid-q" className="block text-xs text-slate-600 mb-1">Threshold Adaptif Kualitas Sedang (0.70–0.85)</label>
-                <input id="set-thresh-mid-q" type="number" step="0.01" min="0.4" max="0.99" value={form.threshold_mid_quality ?? 0.75} onChange={(e) => updateForm('threshold_mid_quality', Number(e.target.value))} className="w-full border border-slate-300 rounded px-2.5 py-1.5 text-xs font-mono bg-white" />
+                <label htmlFor="set-thresh-high-q" className="block text-xs text-slate-600 mb-1">Threshold Adaptif Tinggi q &ge; 0.85 (Default 0.55)</label>
+                <input id="set-thresh-high-q" type="number" step="0.01" min="0.4" max="0.95" value={form.threshold_high_quality ?? 0.55} onChange={(e) => updateForm('threshold_high_quality', Number(e.target.value))} className="w-full border border-slate-300 rounded px-2.5 py-1.5 text-xs font-mono bg-white" />
               </div>
               <div>
-                <label htmlFor="set-thresh-clust" className="block text-xs text-slate-600 mb-1">Threshold Clustering Anonim (Default 0.70)</label>
-                <input id="set-thresh-clust" type="number" step="0.01" min="0.2" max="0.99" value={form.threshold_clustering} onChange={(e) => updateForm('threshold_clustering', Number(e.target.value))} className="w-full border border-slate-300 rounded px-2.5 py-1.5 text-xs font-mono bg-white" />
+                <label htmlFor="set-thresh-mid-q" className="block text-xs text-slate-600 mb-1">Threshold Adaptif Sedang 0.70–0.85 (Default 0.62)</label>
+                <input id="set-thresh-mid-q" type="number" step="0.01" min="0.4" max="0.99" value={form.threshold_mid_quality ?? 0.62} onChange={(e) => updateForm('threshold_mid_quality', Number(e.target.value))} className="w-full border border-slate-300 rounded px-2.5 py-1.5 text-xs font-mono bg-white" />
               </div>
               <div>
-                <label htmlFor="face-maint-target" className="block text-xs text-slate-600 mb-1">Target Maintenance Wajah (Default 0.80)</label>
+                <label htmlFor="set-thresh-clust" className="block text-xs text-slate-600 mb-1">Threshold Clustering Anonim (Default 0.60)</label>
+                <input id="set-thresh-clust" type="number" step="0.01" min="0.2" max="0.99" value={form.threshold_clustering ?? 0.60} onChange={(e) => updateForm('threshold_clustering', Number(e.target.value))} className="w-full border border-slate-300 rounded px-2.5 py-1.5 text-xs font-mono bg-white" />
+              </div>
+              <div>
+                <label htmlFor="face-maint-target" className="block text-xs text-slate-600 mb-1">Target Maintenance Wajah (Default 0.70)</label>
                 <input
                   id="face-maint-target"
                   type="number"
                   step="0.01"
                   min="0.5"
                   max="0.99"
-                  value={form.face_maintenance_target ?? 0.80}
+                  value={form.face_maintenance_target ?? 0.70}
                   onChange={(e) => updateForm('face_maintenance_target', Number(e.target.value))}
                   className="w-full border border-slate-300 rounded px-2.5 py-1.5 text-xs font-mono bg-white"
                 />
               </div>
               <div>
-                <label htmlFor="set-blur-threshold" className="block text-xs text-slate-600 mb-1">Blur Threshold Laplacian Min (Default 100)</label>
+                <label htmlFor="set-blur-threshold" className="block text-xs text-slate-600 mb-1">Blur Threshold Laplacian Min (Default 85)</label>
                 <input
                   id="set-blur-threshold"
                   type="number"
                   min="10"
                   max="2000"
-                  value={form.blur_threshold ?? 100}
+                  value={form.blur_threshold ?? 85}
                   onChange={(e) => updateForm('blur_threshold', Number(e.target.value))}
                   className="w-full border border-slate-300 rounded px-2.5 py-1.5 text-xs font-mono bg-white"
                 />
               </div>
               <div>
-                <label htmlFor="set-max-yaw" className="block text-xs text-slate-600 mb-1">Batas Pose Yaw Maksimal (°) (Default 30)</label>
+                <label htmlFor="set-max-yaw" className="block text-xs text-slate-600 mb-1">Batas Pose Yaw Maksimal (°) (Default 25)</label>
                 <input
                   id="set-max-yaw"
                   type="number"
                   min="5"
                   max="65"
-                  value={form.max_yaw_deg ?? 30}
+                  value={form.max_yaw_deg ?? 25}
                   onChange={(e) => updateForm('max_yaw_deg', Number(e.target.value))}
                   className="w-full border border-slate-300 rounded px-2.5 py-1.5 text-xs font-mono bg-white"
                 />
               </div>
               <div>
-                <label htmlFor="set-max-pitch" className="block text-xs text-slate-600 mb-1">Batas Pose Pitch Maksimal (°) (Default 25)</label>
+                <label htmlFor="set-max-pitch" className="block text-xs text-slate-600 mb-1">Batas Pose Pitch Maksimal (°) (Default 20)</label>
                 <input
                   id="set-max-pitch"
                   type="number"
                   min="5"
                   max="65"
-                  value={form.max_pitch_deg ?? 25}
+                  value={form.max_pitch_deg ?? 20}
                   onChange={(e) => updateForm('max_pitch_deg', Number(e.target.value))}
                   className="w-full border border-slate-300 rounded px-2.5 py-1.5 text-xs font-mono bg-white"
                 />
               </div>
               <div>
-                <label htmlFor="set-ready-hits" className="block text-xs text-slate-600 mb-1">Syarat READY: Min Hit Count</label>
+                <label htmlFor="set-max-roll" className="block text-xs text-slate-600 mb-1">Batas Pose Roll Maksimal (°) (Default 15)</label>
+                <input
+                  id="set-max-roll"
+                  type="number"
+                  min="5"
+                  max="45"
+                  value={form.max_roll_deg ?? 15}
+                  onChange={(e) => updateForm('max_roll_deg', Number(e.target.value))}
+                  className="w-full border border-slate-300 rounded px-2.5 py-1.5 text-xs font-mono bg-white"
+                />
+              </div>
+              <div>
+                <label htmlFor="set-ready-hits" className="block text-xs text-slate-600 mb-1">Syarat READY: Min Hit Count (Default 5)</label>
                 <input id="set-ready-hits" type="number" value={form.cluster_ready_hits} onChange={(e) => updateForm('cluster_ready_hits', Number(e.target.value))} className="w-full border border-slate-300 rounded px-2.5 py-1.5 text-xs font-mono bg-white" />
               </div>
               <div>
-                <label htmlFor="set-ready-days" className="block text-xs text-slate-600 mb-1">Syarat READY: Min Hari Berbeda</label>
+                <label htmlFor="set-ready-days" className="block text-xs text-slate-600 mb-1">Syarat READY: Min Hari Berbeda (Default 2)</label>
                 <input id="set-ready-days" type="number" value={form.cluster_ready_days} onChange={(e) => updateForm('cluster_ready_days', Number(e.target.value))} className="w-full border border-slate-300 rounded px-2.5 py-1.5 text-xs font-mono bg-white" />
               </div>
               <div>
-                <label htmlFor="set-archive-days" className="block text-xs text-slate-600 mb-1">Auto-Arsip / Hapus Cluster (Hari)</label>
+                <label htmlFor="set-archive-days" className="block text-xs text-slate-600 mb-1">Auto-Arsip / TTL Anonim (Default 14 / 90 Hari)</label>
                 <div className="flex gap-2">
                   <input id="set-archive-days" aria-label="Auto-Arsip Cluster (Hari)" type="number" value={form.cluster_archive_days} onChange={(e) => updateForm('cluster_archive_days', Number(e.target.value))} className="w-full border border-slate-300 rounded px-2.5 py-1.5 text-xs font-mono bg-white" />
-                  <input aria-label="Auto-Hapus Cluster (Hari)" type="number" value={form.cluster_delete_days} onChange={(e) => updateForm('cluster_delete_days', Number(e.target.value))} className="w-full border border-slate-300 rounded px-2.5 py-1.5 text-xs font-mono bg-white" />
+                  <input aria-label="TTL Auto-Hapus Cluster Anonim (Hari)" type="number" value={form.cluster_delete_days} onChange={(e) => updateForm('cluster_delete_days', Number(e.target.value))} className="w-full border border-slate-300 rounded px-2.5 py-1.5 text-xs font-mono bg-white" />
                 </div>
               </div>
               <div>
@@ -653,7 +726,7 @@ export const SettingsUsersView: React.FC<SettingsUsersViewProps> = ({
 
           <div className="sm:col-span-2 lg:col-span-3 flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
             <span className="text-xs text-slate-500">
-              Anti-spoofing &amp; liveness dinonaktifkan sesuai kebijakan gerbang. <strong>Kacamata</strong> didukung otomatis (threshold 0.70); <strong>masker penutup wajah</strong> ditolak otomatis (<span className="font-mono">DROP:landmark</span>).
+              Anti-spoofing &amp; liveness dinonaktifkan sesuai kebijakan gerbang. <strong>Kacamata</strong> didukung otomatis (threshold {Number(form.threshold_recognition ?? 0.6).toFixed(2)}); <strong>masker penutup wajah</strong> ditolak otomatis (<span className="font-mono">DROP:landmark</span>).
             </span>
             <div className="flex items-center gap-2">
               {dirtySettings && (

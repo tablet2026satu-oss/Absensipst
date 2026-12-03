@@ -1104,7 +1104,7 @@ export function normalizeCaptureJpegQuality(rawValue: unknown): number {
 
 export function normalizeMinFaceSize(rawValue: unknown): number {
   const num = Number(rawValue);
-  if (!Number.isFinite(num)) return 320;
+  if (!Number.isFinite(num)) return 95;
   return Math.min(4096, Math.max(16, Math.round(num)));
 }
 

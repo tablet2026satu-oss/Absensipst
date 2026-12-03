@@ -314,7 +314,7 @@ pub fn format_manual_resolution(width: u32, height: u32) -> String {
 
 pub fn normalize_min_face_size(raw: f64) -> i64 {
     if !raw.is_finite() {
-        return 320;
+        return 95;
     }
     (raw.round() as i64).clamp(16, 4096)
 }
@@ -668,60 +668,46 @@ pub struct FaceMatchResult {
     pub dim_mismatch_count: usize,
 }
 
-pub fn find_best_face_match(
-    entries: &[(i64, Vec<f32>)],
-    query_embedding: &[f32],
+#[inline]
+fn update_top2_candidates(
+    row_id: i64,
+    dot: f64,
+    top1_id: &mut Option<i64>,
+    top1_sim: &mut f64,
+    top2_id: &mut Option<i64>,
+    top2_sim: &mut f64,
+) {
+    let better_than_top1 =
+        dot > *top1_sim || (dot == *top1_sim && top1_id.is_none_or(|prev| row_id < prev));
+    if better_than_top1 {
+        if let Some(prev_id) = *top1_id {
+            if prev_id != row_id
+                && (*top1_sim > *top2_sim
+                    || (*top1_sim == *top2_sim && top2_id.is_none_or(|p2| prev_id < p2)))
+            {
+                *top2_sim = *top1_sim;
+                *top2_id = Some(prev_id);
+            }
+        }
+        *top1_sim = dot;
+        *top1_id = Some(row_id);
+    } else if Some(row_id) != *top1_id
+        && (dot > *top2_sim || (dot == *top2_sim && top2_id.is_none_or(|p2| row_id < p2)))
+    {
+        *top2_sim = dot;
+        *top2_id = Some(row_id);
+    }
+}
+
+fn finalize_face_match_result(
+    top1_id: Option<i64>,
+    top1_sim: f64,
+    top2_id: Option<i64>,
+    top2_sim: f64,
     threshold: f64,
     min_margin: f64,
+    dim_mismatch_count: usize,
 ) -> FaceMatchResult {
-    let dim = query_embedding.len();
-    let Some(query) = normalize_unit_f32(query_embedding) else {
-        return FaceMatchResult {
-            best_id: None,
-            best_similarity: 0.0,
-            top_any_similarity: 0.0,
-            second_best_similarity: 0.0,
-            margin: 0.0,
-            rejected_reason: Some("no_match"),
-            dim_mismatch_count: 0,
-        };
-    };
-
-    let mut dim_mismatch_count = 0usize;
-    let mut top1_id: Option<i64> = None;
-    let mut top1_sim = f64::NEG_INFINITY;
-    let mut top2_id: Option<i64> = None;
-    let mut top2_sim = f64::NEG_INFINITY;
-
-    for (row_id, emb) in entries {
-        let Some(unit) = normalize_unit_f32(emb) else {
-            continue;
-        };
-        if unit.len() != dim {
-            dim_mismatch_count += 1;
-            continue;
-        }
-        let dot: f64 = query
-            .iter()
-            .zip(unit.iter())
-            .map(|(&q, &m)| f64::from(q) * f64::from(m))
-            .sum();
-
-        if dot > top1_sim {
-            if let Some(prev_id) = top1_id {
-                if prev_id != *row_id && top1_sim > top2_sim {
-                    top2_sim = top1_sim;
-                    top2_id = Some(prev_id);
-                }
-            }
-            top1_sim = dot;
-            top1_id = Some(*row_id);
-        } else if Some(*row_id) != top1_id && dot > top2_sim {
-            top2_sim = dot;
-            top2_id = Some(*row_id);
-        }
-    }
-
     let safe_top1 = if top1_sim.is_finite() {
         top1_sim.max(0.0)
     } else {
@@ -741,7 +727,7 @@ pub fn find_best_face_match(
     let eff_margin = if min_margin.is_finite() {
         min_margin.max(0.0)
     } else {
-        0.08
+        0.09
     };
 
     if top1_id.is_none() || safe_top1 < threshold {
@@ -783,6 +769,221 @@ pub fn find_best_face_match(
     }
 }
 
+pub fn find_best_face_match(
+    entries: &[(i64, Vec<f32>)],
+    query_embedding: &[f32],
+    threshold: f64,
+    min_margin: f64,
+) -> FaceMatchResult {
+    let dim = query_embedding.len();
+    let Some(query) = normalize_unit_f32(query_embedding) else {
+        return FaceMatchResult {
+            best_id: None,
+            best_similarity: 0.0,
+            top_any_similarity: 0.0,
+            second_best_similarity: 0.0,
+            margin: 0.0,
+            rejected_reason: Some("no_match"),
+            dim_mismatch_count: 0,
+        };
+    };
+
+    let mut dim_mismatch_count = 0usize;
+    let mut top1_id: Option<i64> = None;
+    let mut top1_sim = f64::NEG_INFINITY;
+    let mut top2_id: Option<i64> = None;
+    let mut top2_sim = f64::NEG_INFINITY;
+
+    for (row_id, emb) in entries {
+        let Some(unit) = normalize_unit_f32(emb) else {
+            continue;
+        };
+        if unit.len() != dim {
+            dim_mismatch_count += 1;
+            continue;
+        }
+        let dot: f64 = query
+            .iter()
+            .zip(unit.iter())
+            .map(|(&q, &m)| f64::from(q) * f64::from(m))
+            .sum();
+
+        update_top2_candidates(
+            *row_id,
+            dot,
+            &mut top1_id,
+            &mut top1_sim,
+            &mut top2_id,
+            &mut top2_sim,
+        );
+    }
+
+    finalize_face_match_result(
+        top1_id,
+        top1_sim,
+        top2_id,
+        top2_sim,
+        threshold,
+        min_margin,
+        dim_mismatch_count,
+    )
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct ClusterCentroidIndex {
+    initialized: bool,
+    ids: Vec<i64>,
+    unit_centroids: Vec<Vec<f32>>,
+    id_to_slot: HashMap<i64, usize>,
+}
+
+impl ClusterCentroidIndex {
+    pub fn is_initialized(&self) -> bool {
+        self.initialized
+    }
+
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.ids.clear();
+        self.unit_centroids.clear();
+        self.id_to_slot.clear();
+        self.ids.shrink_to_fit();
+        self.unit_centroids.shrink_to_fit();
+        self.id_to_slot.shrink_to_fit();
+        self.initialized = false;
+    }
+
+    pub fn rebuild_from_raw(&mut self, entries: Vec<(i64, Vec<f32>)>) {
+        self.ids.clear();
+        self.unit_centroids.clear();
+        self.id_to_slot.clear();
+        self.ids.reserve(entries.len());
+        self.unit_centroids.reserve(entries.len());
+        self.id_to_slot.reserve(entries.len());
+
+        for (cid, raw) in entries {
+            let Some(unit) = normalize_unit_f32(&raw) else {
+                continue;
+            };
+            if let Some(&slot) = self.id_to_slot.get(&cid) {
+                self.unit_centroids[slot] = unit;
+            } else {
+                let slot = self.ids.len();
+                self.ids.push(cid);
+                self.unit_centroids.push(unit);
+                self.id_to_slot.insert(cid, slot);
+            }
+        }
+        self.initialized = true;
+    }
+
+    pub fn upsert(&mut self, cluster_id: i64, centroid: &[f32]) {
+        if !self.initialized {
+            return;
+        }
+        let Some(unit) = normalize_unit_f32(centroid) else {
+            self.remove(cluster_id);
+            return;
+        };
+        if let Some(&slot) = self.id_to_slot.get(&cluster_id) {
+            self.unit_centroids[slot] = unit;
+        } else {
+            let slot = self.ids.len();
+            self.ids.push(cluster_id);
+            self.unit_centroids.push(unit);
+            self.id_to_slot.insert(cluster_id, slot);
+        }
+    }
+
+    pub fn remove(&mut self, cluster_id: i64) {
+        if !self.initialized {
+            return;
+        }
+        let Some(slot) = self.id_to_slot.remove(&cluster_id) else {
+            return;
+        };
+        let last = self.ids.len() - 1;
+        if slot != last {
+            let moved_id = self.ids[last];
+            self.ids.swap_remove(slot);
+            self.unit_centroids.swap_remove(slot);
+            self.id_to_slot.insert(moved_id, slot);
+        } else {
+            self.ids.pop();
+            self.unit_centroids.pop();
+        }
+        if self.ids.capacity() > 256 && self.ids.len().saturating_mul(4) < self.ids.capacity() {
+            self.ids.shrink_to_fit();
+            self.unit_centroids.shrink_to_fit();
+            self.id_to_slot.shrink_to_fit();
+        }
+    }
+
+    pub fn find_best_match(
+        &self,
+        query_embedding: &[f32],
+        threshold: f64,
+        min_margin: f64,
+    ) -> FaceMatchResult {
+        let dim = query_embedding.len();
+        let Some(query) = normalize_unit_f32(query_embedding) else {
+            return FaceMatchResult {
+                best_id: None,
+                best_similarity: 0.0,
+                top_any_similarity: 0.0,
+                second_best_similarity: 0.0,
+                margin: 0.0,
+                rejected_reason: Some("no_match"),
+                dim_mismatch_count: 0,
+            };
+        };
+
+        let mut dim_mismatch_count = 0usize;
+        let mut top1_id: Option<i64> = None;
+        let mut top1_sim = f64::NEG_INFINITY;
+        let mut top2_id: Option<i64> = None;
+        let mut top2_sim = f64::NEG_INFINITY;
+
+        for (idx, unit) in self.unit_centroids.iter().enumerate() {
+            if unit.len() != dim {
+                dim_mismatch_count += 1;
+                continue;
+            }
+            let dot: f64 = query
+                .iter()
+                .zip(unit.iter())
+                .map(|(&q, &m)| f64::from(q) * f64::from(m))
+                .sum();
+            let row_id = self.ids[idx];
+            update_top2_candidates(
+                row_id,
+                dot,
+                &mut top1_id,
+                &mut top1_sim,
+                &mut top2_id,
+                &mut top2_sim,
+            );
+        }
+
+        finalize_face_match_result(
+            top1_id,
+            top1_sim,
+            top2_id,
+            top2_sim,
+            threshold,
+            min_margin,
+            dim_mismatch_count,
+        )
+    }
+}
+
 pub fn round_embedding_for_json(vec: &[f32]) -> Vec<f64> {
     vec.iter()
         .map(|&v| ((f64::from(v) * 100_000.0).round()) / 100_000.0)
@@ -821,16 +1022,11 @@ pub fn compute_downscale_dimensions(w: u32, h: u32, max_side: u32) -> (u32, u32,
 }
 
 pub fn remove_snapshot_if_local(data_dir: &Path, rel_path: Option<&str>) {
-    let Some(rel) = rel_path else {
-        return;
-    };
-    if let Some(sub) = rel.strip_prefix("/data/snapshots/") {
-        if sub.contains("..") || sub.contains('/') || sub.contains('\\') {
-            return;
-        }
-        let full = data_dir.join("snapshots").join(sub);
-        let _ = fs::remove_file(full);
-    }
+    let _ = crate::system::move_snapshot_to_trash(data_dir, rel_path);
+}
+
+pub fn trash_snapshot_if_local(data_dir: &Path, rel_path: Option<&str>) -> bool {
+    crate::system::move_snapshot_to_trash(data_dir, rel_path)
 }
 
 pub fn persist_compact_photo_data_url(
@@ -850,6 +1046,10 @@ pub fn persist_compact_photo_data_url(
         } else {
             None
         };
+    }
+    if crate::system::is_snapshot_storage_paused(data_dir) {
+        tracing::warn!("[Storage] Kapasitas >= 90%, penulisan snapshot baru dihentikan sementara.");
+        return None;
     }
     let after_prefix = raw.strip_prefix("data:image/")?;
     let (ext_raw, b64_part) = after_prefix.split_once(";base64,")?;
@@ -889,7 +1089,7 @@ pub fn persist_compact_photo_data_url(
                 );
                 if encoder.encode_image(&out_img).is_ok() {
                     let fname = format!("{safe_prefix}.jpg");
-                    if fs::write(snaps_dir.join(&fname), &jpg_out).is_ok() {
+                    if crate::system::write_bytes_atomic(&snaps_dir.join(&fname), &jpg_out).is_ok() {
                         return Some(format!("/data/snapshots/{fname}"));
                     }
                 }
@@ -903,7 +1103,7 @@ pub fn persist_compact_photo_data_url(
         _ => "jpg",
     };
     let fname = format!("{safe_prefix}.{clean_ext}");
-    fs::write(snaps_dir.join(&fname), &decoded_bytes).ok()?;
+    crate::system::write_bytes_atomic(&snaps_dir.join(&fname), &decoded_bytes).ok()?;
     Some(format!("/data/snapshots/{fname}"))
 }
 
@@ -1017,11 +1217,16 @@ pub struct StorageBreakdown {
     pub sqlite_bytes: u64,
     pub wal_bytes: u64,
     pub snapshots_bytes: u64,
+    pub trash_bytes: u64,
     pub backups_bytes: u64,
     pub tts_cache_bytes: u64,
     pub logs_bytes: u64,
     pub other_bytes: u64,
     pub total_bytes: u64,
+    pub limit_bytes: u64,
+    pub usage_pct: f64,
+    pub disk_alert_80: bool,
+    pub snapshots_paused_90: bool,
     pub rows: StorageRowCounts,
 }
 
@@ -1041,11 +1246,13 @@ pub fn compute_storage_files_breakdown(data_dir: &Path, sqlite_file: &Path, rows
     let wal_bytes = file_size_bytes(&sqlite_wal);
 
     let snapshots_dir = data_dir.join("snapshots");
+    let trash_dir = data_dir.join(".trash");
     let backups_dir = data_dir.join("backups");
     let tts_cache_dir = data_dir.join("tts_cache");
     let wa_auth_dir = data_dir.join("wa_auth");
 
     let snapshots_bytes = dir_size_bytes(&snapshots_dir);
+    let trash_bytes = dir_size_bytes(&trash_dir);
     let backups_bytes = dir_size_bytes(&backups_dir);
     let tts_cache_bytes = dir_size_bytes(&tts_cache_dir);
     let wa_auth_bytes = dir_size_bytes(&wa_auth_dir);
@@ -1069,7 +1276,7 @@ pub fn compute_storage_files_breakdown(data_dir: &Path, sqlite_file: &Path, rows
                     root_other_bytes += meta.len();
                 }
             } else if meta.is_dir() {
-                if p == snapshots_dir || p == backups_dir || p == tts_cache_dir || p == wa_auth_dir {
+                if p == snapshots_dir || p == trash_dir || p == backups_dir || p == tts_cache_dir || p == wa_auth_dir {
                     continue;
                 }
                 if name == "logs" {
@@ -1082,18 +1289,33 @@ pub fn compute_storage_files_breakdown(data_dir: &Path, sqlite_file: &Path, rows
     }
 
     let other_bytes = wa_auth_bytes + root_other_bytes;
-    let total_bytes =
-        sqlite_bytes + wal_bytes + snapshots_bytes + backups_bytes + tts_cache_bytes + logs_bytes + other_bytes;
+    let total_bytes = sqlite_bytes
+        + wal_bytes
+        + snapshots_bytes
+        + trash_bytes
+        + backups_bytes
+        + tts_cache_bytes
+        + logs_bytes
+        + other_bytes;
+    let limit_bytes = crate::system::data_max_bytes().max(1);
+    let usage_pct = (((total_bytes as f64 / limit_bytes as f64) * 100.0) * 10.0).round() / 10.0;
+    let disk_alert_80 = total_bytes >= crate::system::disk_alert_80_bytes();
+    let snapshots_paused_90 = total_bytes >= crate::system::disk_stop_snapshots_90_bytes();
 
     StorageBreakdown {
         sqlite_bytes,
         wal_bytes,
         snapshots_bytes,
+        trash_bytes,
         backups_bytes,
         tts_cache_bytes,
         logs_bytes,
         other_bytes,
         total_bytes,
+        limit_bytes,
+        usage_pct,
+        disk_alert_80,
+        snapshots_paused_90,
         rows,
     }
 }
@@ -1151,5 +1373,51 @@ mod tests {
         let close = find_best_face_match(&entries, &[0.71, 0.70, 0.0, 0.0], 0.70, 0.08);
         assert_eq!(close.best_id, None);
         assert_eq!(close.rejected_reason, Some("ambiguous_margin"));
+    }
+
+    #[test]
+    fn test_cluster_centroid_index_upsert_remove_and_match_parity() {
+        let mut idx = ClusterCentroidIndex::default();
+        assert!(!idx.is_initialized());
+        assert!(idx.is_empty());
+
+        idx.rebuild_from_raw(vec![
+            (1, vec![2.0, 0.0, 0.0, 0.0]),
+            (2, vec![0.0, 3.0, 0.0, 0.0]),
+            (3, vec![0.0, 0.0, 0.0, 0.0]), // zero vector should be skipped cleanly
+        ]);
+        assert!(idx.is_initialized());
+        assert_eq!(idx.len(), 2);
+
+        let m1 = idx.find_best_match(&[0.98, 0.05, 0.0, 0.0], 0.70, 0.08);
+        assert_eq!(m1.best_id, Some(1));
+
+        // Upsert new cluster #4 & remove cluster #1 (tests swap_remove slot consistency)
+        idx.upsert(4, &[0.0, 0.0, 1.0, 0.0]);
+        assert_eq!(idx.len(), 3);
+        idx.remove(1);
+        assert_eq!(idx.len(), 2);
+
+        // Cluster #1 must be completely gone, query along X no longer matches #1
+        let m_gone = idx.find_best_match(&[1.0, 0.0, 0.0, 0.0], 0.70, 0.08);
+        assert_eq!(m_gone.best_id, None);
+
+        // Query along Z must still find #4 even after #1 was swap-removed
+        let m4 = idx.find_best_match(&[0.0, 0.0, 0.99, 0.05], 0.70, 0.08);
+        assert_eq!(m4.best_id, Some(4));
+
+        // Upsert invalid zero vector removes existing entry without leaving junk
+        idx.upsert(4, &[0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(idx.len(), 1);
+
+        // Exact tie-break parity with find_best_face_match (lower ID wins regardless of slot order)
+        idx.upsert(10, &[1.0, 0.0, 0.0, 0.0]);
+        idx.upsert(5, &[1.0, 0.0, 0.0, 0.0]);
+        let tie_res = idx.find_best_match(&[1.0, 0.0, 0.0, 0.0], 0.70, 0.0);
+        assert_eq!(tie_res.best_id, Some(5));
+
+        idx.clear();
+        assert!(!idx.is_initialized());
+        assert!(idx.is_empty());
     }
 }

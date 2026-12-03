@@ -17,7 +17,7 @@ use crate::{
         StudentRecord,
     },
     db_attendance::load_settings_tx,
-    face_ai::{remove_snapshot_if_local, CLUSTER_MAX_HITS},
+    face_ai::{trash_snapshot_if_local, CLUSTER_MAX_HITS},
 };
 
 #[derive(Debug, Clone)]
@@ -37,11 +37,10 @@ pub struct ReembedClusterCandidate {
     pub best_snapshot_path: String,
 }
 
-fn cleanup_cluster_snapshots_except(
-    data_dir: &Path,
+fn collect_cluster_snapshots_except(
     cluster: &AnonymousClusterEntity,
     keep_path: Option<&str>,
-) {
+) -> Vec<String> {
     let mut candidates = HashSet::new();
     if !cluster.best_snapshot_path.is_empty() {
         candidates.insert(cluster.best_snapshot_path.clone());
@@ -51,12 +50,10 @@ fn cleanup_cluster_snapshots_except(
             candidates.insert(hs.snapshot_path.clone());
         }
     }
-    for p in candidates {
-        if keep_path.is_some_and(|kp| kp == p) {
-            continue;
-        }
-        remove_snapshot_if_local(data_dir, Some(&p));
-    }
+    candidates
+        .into_iter()
+        .filter(|p| keep_path.is_none_or(|kp| kp != p))
+        .collect()
 }
 
 fn read_cluster_entity_tx(
@@ -165,7 +162,7 @@ impl DbPool {
         student_id: i64,
         now_str: &str,
     ) -> Result<StudentRecord, DbOpError> {
-        let updated = {
+        let (updated, trash_paths) = {
             let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             let tx = conn.transaction()?;
 
@@ -222,12 +219,16 @@ impl DbPool {
                 params![cluster_id],
             )?;
 
-            cleanup_cluster_snapshots_except(data_dir, &cluster, next_foto.as_deref());
+            let to_trash = collect_cluster_snapshots_except(&cluster, next_foto.as_deref());
             let refreshed = read_student_by_id_tx(&tx, student.id)?
                 .ok_or_else(|| DbOpError::NotFound("Siswa tidak ditemukan.".to_string()))?;
             tx.commit()?;
-            refreshed
+            (refreshed, to_trash)
         };
+        for p in trash_paths {
+            trash_snapshot_if_local(data_dir, Some(&p));
+        }
+        self.remove_cluster_from_index(cluster_id);
         self.bump_version();
         Ok(updated)
     }
@@ -245,7 +246,7 @@ impl DbPool {
         wa_ortu: &str,
         now_str: &str,
     ) -> Result<StudentRecord, DbOpError> {
-        let created = {
+        let (created, trash_paths) = {
             let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             let tx = conn.transaction()?;
 
@@ -320,13 +321,17 @@ impl DbPool {
                 "DELETE FROM anonymous_clusters WHERE id = ?1",
                 params![cluster_id],
             )?;
-            cleanup_cluster_snapshots_except(data_dir, &cluster, foto_ref.as_deref());
+            let to_trash = collect_cluster_snapshots_except(&cluster, foto_ref.as_deref());
 
             let refreshed = read_student_by_id_tx(&tx, next_id)?
                 .ok_or_else(|| DbOpError::NotFound("Siswa gagal dibuat.".to_string()))?;
             tx.commit()?;
-            refreshed
+            (refreshed, to_trash)
         };
+        for p in trash_paths {
+            trash_snapshot_if_local(data_dir, Some(&p));
+        }
+        self.remove_cluster_from_index(cluster_id);
         self.bump_version();
         Ok(created)
     }
@@ -339,7 +344,7 @@ impl DbPool {
         kategori: &str,
         catatan: &str,
     ) -> Result<(), DbOpError> {
-        {
+        let trash_paths = {
             let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             let tx = conn.transaction()?;
 
@@ -364,13 +369,17 @@ impl DbPool {
                 "DELETE FROM anonymous_clusters WHERE id = ?1",
                 params![cluster_id],
             )?;
-            cleanup_cluster_snapshots_except(
-                data_dir,
+            let to_trash = collect_cluster_snapshots_except(
                 &cluster,
                 Some(cluster.best_snapshot_path.as_str()),
             );
             tx.commit()?;
+            to_trash
+        };
+        for p in trash_paths {
+            trash_snapshot_if_local(data_dir, Some(&p));
         }
+        self.remove_cluster_from_index(cluster_id);
         self.bump_version();
         Ok(())
     }
@@ -380,19 +389,24 @@ impl DbPool {
         data_dir: &Path,
         cluster_id: i64,
     ) -> Result<(), DbOpError> {
-        {
+        let trash_paths = {
             let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             let tx = conn.transaction()?;
             let Some(cluster) = read_cluster_entity_tx(&tx, cluster_id)? else {
                 return Err(DbOpError::NotFound("Cluster tidak ditemukan.".to_string()));
             };
-            cleanup_cluster_snapshots_except(data_dir, &cluster, None);
+            let to_trash = collect_cluster_snapshots_except(&cluster, None);
             tx.execute(
                 "DELETE FROM anonymous_clusters WHERE id = ?1",
                 params![cluster_id],
             )?;
             tx.commit()?;
+            to_trash
+        };
+        for p in trash_paths {
+            trash_snapshot_if_local(data_dir, Some(&p));
         }
+        self.remove_cluster_from_index(cluster_id);
         self.bump_version();
         Ok(())
     }
@@ -417,28 +431,37 @@ impl DbPool {
                     "Foto hit tidak ditemukan di cluster ini.".to_string(),
                 ));
             }
-            if outcome.should_remove_file {
-                if let Some(ref hit) = outcome.removed_hit {
-                    remove_snapshot_if_local(data_dir, Some(&hit.snapshot_path));
-                }
-            }
+            let trash_path = if outcome.should_remove_file {
+                outcome.removed_hit.as_ref().map(|h| h.snapshot_path.clone())
+            } else {
+                None
+            };
 
             let out = if outcome.deleted_cluster || outcome.updated_cluster.is_none() {
                 tx.execute(
                     "DELETE FROM anonymous_clusters WHERE id = ?1",
                     params![cluster_id],
                 )?;
-                (true, None)
+                (true, None, None, trash_path)
             } else {
                 let updated = outcome.updated_cluster.unwrap();
                 write_cluster_entity_tx(&tx, &updated)?;
-                (false, Some(updated.to_client_json()))
+                let json_out = updated.to_client_json();
+                (false, Some(json_out), Some(updated.centroid), trash_path)
             };
             tx.commit()?;
             out
         };
+        if let Some(ref tp) = result.3 {
+            trash_snapshot_if_local(data_dir, Some(tp));
+        }
+        if result.0 {
+            self.remove_cluster_from_index(cluster_id);
+        } else if let Some(ref centroid) = result.2 {
+            self.upsert_cluster_in_index(cluster_id, centroid);
+        }
         self.bump_version();
-        Ok(result)
+        Ok((result.0, result.1))
     }
 
     pub fn remove_cluster_hits_batch(
@@ -460,26 +483,39 @@ impl DbPool {
                     "Gambar yang dipilih tidak ditemukan pada cluster ini.".to_string(),
                 ));
             }
-            for fp in &outcome.removed_file_paths {
-                remove_snapshot_if_local(data_dir, Some(fp));
-            }
+            let trash_paths = outcome.removed_file_paths.clone();
 
             let out = if outcome.deleted_cluster || outcome.updated_cluster.is_none() {
                 tx.execute(
                     "DELETE FROM anonymous_clusters WHERE id = ?1",
                     params![cluster_id],
                 )?;
-                (true, outcome.removed_count, None)
+                (true, outcome.removed_count, None, None, trash_paths)
             } else {
                 let updated = outcome.updated_cluster.unwrap();
                 write_cluster_entity_tx(&tx, &updated)?;
-                (false, outcome.removed_count, Some(updated.to_client_json()))
+                let json_out = updated.to_client_json();
+                (
+                    false,
+                    outcome.removed_count,
+                    Some(json_out),
+                    Some(updated.centroid),
+                    trash_paths,
+                )
             };
             tx.commit()?;
             out
         };
+        for fp in &result.4 {
+            trash_snapshot_if_local(data_dir, Some(fp));
+        }
+        if result.0 {
+            self.remove_cluster_from_index(cluster_id);
+        } else if let Some(ref centroid) = result.3 {
+            self.upsert_cluster_in_index(cluster_id, centroid);
+        }
         self.bump_version();
-        Ok(result)
+        Ok((result.0, result.1, result.2))
     }
 
     pub fn set_cluster_primary_hit(
@@ -488,7 +524,7 @@ impl DbPool {
         snapshot_path: Option<&str>,
         hit_index: Option<usize>,
     ) -> Result<Value, DbOpError> {
-        let out = {
+        let (out, centroid) = {
             let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             let tx = conn.transaction()?;
             let Some(cluster) = read_cluster_entity_tx(&tx, cluster_id)? else {
@@ -502,8 +538,9 @@ impl DbPool {
             };
             write_cluster_entity_tx(&tx, &updated)?;
             tx.commit()?;
-            updated.to_client_json()
+            (updated.to_client_json(), updated.centroid)
         };
+        self.upsert_cluster_in_index(cluster_id, &centroid);
         self.bump_version();
         Ok(out)
     }
@@ -514,7 +551,7 @@ impl DbPool {
         snapshot_path: Option<&str>,
         hit_index: Option<usize>,
     ) -> Result<i64, DbOpError> {
-        let new_id = {
+        let (new_id, src_centroid, new_centroid) = {
             let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             let tx = conn.transaction()?;
             let Some(cluster) = read_cluster_entity_tx(&tx, cluster_id)? else {
@@ -623,8 +660,10 @@ impl DbPool {
                 ],
             )?;
             tx.commit()?;
-            new_cluster_id
+            (new_cluster_id, updated_src.centroid, new_cluster.centroid)
         };
+        self.upsert_cluster_in_index(cluster_id, &src_centroid);
+        self.upsert_cluster_in_index(new_id, &new_centroid);
         self.bump_version();
         Ok(new_id)
     }
@@ -635,7 +674,7 @@ impl DbPool {
         source_id: i64,
         target_id: i64,
     ) -> Result<(), DbOpError> {
-        {
+        let (merged_centroid, trash_paths) = {
             let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             let tx = conn.transaction()?;
             let Some(source) = read_cluster_entity_tx(&tx, source_id)? else {
@@ -650,7 +689,7 @@ impl DbPool {
             };
             let settings = load_settings_tx(&tx)?;
             let ready_hits = settings["cluster_ready_hits"].as_i64().unwrap_or(5);
-            let ready_days = settings["cluster_ready_days"].as_i64().unwrap_or(1);
+            let ready_days = settings["cluster_ready_days"].as_i64().unwrap_or(2);
 
             let (merged, removed_paths) = merge_anonymous_clusters_state(
                 &source,
@@ -664,11 +703,14 @@ impl DbPool {
                 "DELETE FROM anonymous_clusters WHERE id = ?1",
                 params![source_id],
             )?;
-            for fp in removed_paths {
-                remove_snapshot_if_local(data_dir, Some(&fp));
-            }
             tx.commit()?;
+            (merged.centroid, removed_paths)
+        };
+        for fp in trash_paths {
+            trash_snapshot_if_local(data_dir, Some(&fp));
         }
+        self.upsert_cluster_in_index(target_id, &merged_centroid);
+        self.remove_cluster_from_index(source_id);
         self.bump_version();
         Ok(())
     }
@@ -909,6 +951,9 @@ impl DbPool {
             }
             tx.commit()?;
         }
+        for (cid, emb, _) in cluster_updates {
+            self.upsert_cluster_in_index(*cid, emb);
+        }
         self.bump_version();
         Ok(())
     }
@@ -969,11 +1014,11 @@ impl DbPool {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
         let settings = load_settings_tx(&tx)?;
-        let thresh_c = settings["threshold_clustering"].as_f64().unwrap_or(0.70);
-        let thresh_r = settings["threshold_recognition"].as_f64().unwrap_or(0.68);
-        let margin_min = settings["match_margin_min"].as_f64().unwrap_or(0.08);
+        let thresh_c = settings["threshold_clustering"].as_f64().unwrap_or(0.60);
+        let thresh_r = settings["threshold_recognition"].as_f64().unwrap_or(0.60);
+        let margin_min = settings["match_margin_min"].as_f64().unwrap_or(0.09);
         let ready_hits = settings["cluster_ready_hits"].as_i64().unwrap_or(5);
-        let ready_days = settings["cluster_ready_days"].as_i64().unwrap_or(1);
+        let ready_days = settings["cluster_ready_days"].as_i64().unwrap_or(2);
 
         let rec = reconcile_split_clusters(
             &clusters,
@@ -1007,10 +1052,6 @@ impl DbPool {
             .chain(rec.auto_assigned_cluster_ids.iter())
         {
             tx.execute("DELETE FROM anonymous_clusters WHERE id = ?1", params![del_id])?;
-        }
-
-        for p in &rec.removed_snapshot_paths {
-            remove_snapshot_if_local(data_dir, Some(p));
         }
 
         if rec.merged_cluster_pairs > 0 || rec.auto_assigned_to_students > 0 {
@@ -1055,6 +1096,10 @@ impl DbPool {
 
         tx.commit()?;
         drop(conn);
+        for p in &rec.removed_snapshot_paths {
+            trash_snapshot_if_local(data_dir, Some(p));
+        }
+        self.invalidate_cluster_index();
         self.bump_version();
         Ok((rec.merged_cluster_pairs, rec.auto_assigned_to_students))
     }

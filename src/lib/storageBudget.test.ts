@@ -136,24 +136,43 @@ test('selectSnapshotsToPruneByQuota protects canonical portraits and evicts orph
   assert.equal(res.reclaimBytes, 700);
 });
 
-test('computeDownscaleDimensions, roundEmbeddingForJson, and computeStorageBudgetStatus enforce 10GB cap math', () => {
+test('computeDownscaleDimensions, roundEmbeddingForJson, and computeStorageBudgetStatus enforce 20GB cap and 80%/90% watermarks', () => {
+  assert.equal(TOTAL_STORAGE_LIMIT_BYTES, 20 * 1024 ** 3);
   assert.equal(STORED_SNAPSHOT_MAX_SIDE_PX, 640);
   assert.deepEqual(computeDownscaleDimensions(1080, 720, 360), { width: 360, height: 240, scaled: true });
   assert.deepEqual(computeDownscaleDimensions(240, 180, 360), { width: 240, height: 180, scaled: false });
   assert.deepEqual(roundEmbeddingForJson([0.123456, -0.987654]), [0.1235, -0.9877]);
 
-  const critical = computeStorageBudgetStatus({
+  const warn = computeStorageBudgetStatus({
     sqlite_bytes: 2 * 1024 ** 3,
     wal_bytes: 0,
-    snapshots_bytes: 7.5 * 1024 ** 3,
+    snapshots_bytes: 14.5 * 1024 ** 3,
     backups_bytes: 0,
     tts_cache_bytes: 0,
     logs_bytes: 0,
     other_bytes: 0,
-    total_bytes: 9.5 * 1024 ** 3,
+    total_bytes: 16.5 * 1024 ** 3,
+    rows: { attendance_logs: 0, wa_queue: 0, notifications: 0, guest_access_logs: 0, auth_sessions: 0 },
+  });
+  assert.equal(warn.limitBytes, TOTAL_STORAGE_LIMIT_BYTES);
+  assert.equal(warn.level, 'WARNING');
+  assert.equal(warn.diskAlert80, true);
+  assert.equal(warn.snapshotsPaused90, false);
+
+  const critical = computeStorageBudgetStatus({
+    sqlite_bytes: 2 * 1024 ** 3,
+    wal_bytes: 0,
+    snapshots_bytes: 16.5 * 1024 ** 3,
+    backups_bytes: 0,
+    tts_cache_bytes: 0,
+    logs_bytes: 0,
+    other_bytes: 0,
+    total_bytes: 18.5 * 1024 ** 3,
     rows: { attendance_logs: 0, wa_queue: 0, notifications: 0, guest_access_logs: 0, auth_sessions: 0 },
   });
   assert.equal(critical.limitBytes, TOTAL_STORAGE_LIMIT_BYTES);
   assert.equal(critical.level, 'CRITICAL');
+  assert.equal(critical.diskAlert80, true);
+  assert.equal(critical.snapshotsPaused90, true);
   assert.equal(critical.needsEmergencyTrim, true);
 });

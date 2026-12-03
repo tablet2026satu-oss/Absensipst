@@ -4,7 +4,7 @@ use std::{
     path::Path,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
     },
 };
 
@@ -21,6 +21,7 @@ use crate::{
         classify_academic_transition, normalize_excel_birth_date, normalize_student_status,
         normalize_wa_phone, parse_kelas_hierarchy, ImportCell,
     },
+    face_ai::ClusterCentroidIndex,
 };
 
 const DAILY_WINDOW_DAYS: i64 = 180;
@@ -152,6 +153,7 @@ impl From<rusqlite::Error> for DbOpError {
 pub struct DbPool {
     pub(crate) conn: Arc<Mutex<Connection>>,
     version: Arc<AtomicU64>,
+    pub(crate) cluster_index: Arc<RwLock<ClusterCentroidIndex>>,
 }
 
 impl DbPool {
@@ -160,6 +162,7 @@ impl DbPool {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             version: Arc::new(AtomicU64::new(1)),
+            cluster_index: Arc::new(RwLock::new(ClusterCentroidIndex::default())),
         })
     }
 }
@@ -476,6 +479,7 @@ pub(crate) fn init_sqlite_connection(sqlite_path: &Path) -> Result<Connection> {
     ensure_initial_seed(&conn)?;
     migrate_settings_v2(&conn)?;
     migrate_settings_v3(&conn)?;
+    migrate_settings_v4(&conn)?;
 
     Ok(conn)
 }
@@ -487,6 +491,39 @@ impl DbPool {
 
     pub(crate) fn bump_version(&self) {
         self.version.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn upsert_cluster_in_index(&self, cluster_id: i64, centroid: &[f32]) {
+        let mut idx = self
+            .cluster_index
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        idx.upsert(cluster_id, centroid);
+    }
+
+    pub(crate) fn remove_cluster_from_index(&self, cluster_id: i64) {
+        let mut idx = self
+            .cluster_index
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        idx.remove(cluster_id);
+    }
+
+    pub(crate) fn invalidate_cluster_index(&self) {
+        let mut idx = self
+            .cluster_index
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        idx.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cluster_index_stats(&self) -> (bool, usize) {
+        let idx = self
+            .cluster_index
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        (idx.is_initialized(), idx.len())
     }
 
     pub(crate) fn with_conn<F, T>(&self, f: F) -> Result<T>
@@ -2123,32 +2160,36 @@ fn ensure_initial_seed(conn: &Connection) -> Result<()> {
 
 pub fn default_settings_json() -> Value {
     let mut m = Map::new();
-    m.insert("settings_version".into(), json!(3));
+    m.insert("settings_version".into(), json!(4));
     m.insert("school_name".into(), json!("SMK Negeri Unggulan"));
-    m.insert("threshold_confidence".into(), json!(0.50));
-    m.insert("threshold_recognition".into(), json!(0.62));
-    m.insert("threshold_clustering".into(), json!(0.62));
-    m.insert("match_margin_min".into(), json!(0.10));
-    m.insert("vote_threshold".into(), json!(0.62));
-    m.insert("vote_window_sec".into(), json!(10));
+    m.insert("threshold_confidence".into(), json!(0.58));
+    m.insert("threshold_recognition".into(), json!(0.60));
+    m.insert("threshold_clustering".into(), json!(0.60));
+    m.insert("match_margin_min".into(), json!(0.09));
+    m.insert("vote_threshold".into(), json!(0.55));
+    m.insert("vote_window_sec".into(), json!(2.5));
     m.insert("adaptive_threshold_enabled".into(), json!(true));
     m.insert("threshold_high_quality".into(), json!(0.55));
-    m.insert("threshold_mid_quality".into(), json!(0.66));
-    m.insert("min_face_size".into(), json!(72.0));
-    m.insert("max_face_size".into(), json!(0));
-    m.insert("blur_threshold".into(), json!(22.0));
-    m.insert("max_yaw_deg".into(), json!(48.0));
-    m.insert("max_pitch_deg".into(), json!(40.0));
+    m.insert("threshold_mid_quality".into(), json!(0.62));
+    m.insert("min_face_size".into(), json!(95.0));
+    m.insert("min_face_size_tracking_px".into(), json!(95));
+    m.insert("min_face_size_snapshot_px".into(), json!(110));
+    m.insert("max_face_size".into(), json!(320));
+    m.insert("blur_threshold".into(), json!(85.0));
+    m.insert("max_yaw_deg".into(), json!(25.0));
+    m.insert("max_pitch_deg".into(), json!(20.0));
+    m.insert("max_roll_deg".into(), json!(15.0));
+    m.insert("ioi_min_px".into(), json!(30.0));
     m.insert("min_face_brightness".into(), json!(24.0));
     m.insert("debug_detection".into(), json!(false));
-    m.insert("min_snapshot_quality".into(), json!(0.50));
+    m.insert("min_snapshot_quality".into(), json!(0.75));
     m.insert("capture_max_width".into(), json!(0));
-    m.insert("capture_jpeg_quality".into(), json!(96));
+    m.insert("capture_jpeg_quality".into(), json!(92));
     m.insert("cluster_ready_hits".into(), json!(5));
-    m.insert("cluster_ready_days".into(), json!(1));
+    m.insert("cluster_ready_days".into(), json!(2));
     m.insert("cluster_sighting_interval_min".into(), json!(30));
-    m.insert("cluster_archive_days".into(), json!(90));
-    m.insert("cluster_delete_days".into(), json!(180));
+    m.insert("cluster_archive_days".into(), json!(14));
+    m.insert("cluster_delete_days".into(), json!(90));
     m.insert("weight_confidence".into(), json!(0.30));
     m.insert("weight_size".into(), json!(0.20));
     m.insert("weight_sharpness".into(), json!(0.30));
@@ -2162,7 +2203,7 @@ pub fn default_settings_json() -> Value {
     m.insert("tts_mode".into(), json!("AUTO_ADAPTIVE"));
     m.insert("tts_max_age_sec".into(), json!(3));
     m.insert("tts_burst_threshold".into(), json!(3));
-    m.insert("face_maintenance_target".into(), json!(0.80));
+    m.insert("face_maintenance_target".into(), json!(0.70));
     m.insert("auto_backup_enabled".into(), json!(true));
     m.insert("backup_retention_count".into(), json!(2));
     m.insert("auto_reembed_enabled".into(), json!(true));
@@ -2257,6 +2298,123 @@ fn migrate_settings_v3(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn should_migrate_num(map: &Map<String, Value>, key: &str, legacy_defaults: &[f64]) -> bool {
+    let Some(val) = map.get(key) else {
+        return true;
+    };
+    let Some(num) = val.as_f64().filter(|n| n.is_finite()) else {
+        return true;
+    };
+    legacy_defaults.iter().any(|d| (num - d).abs() < 1e-6)
+}
+
+fn migrate_settings_v4(conn: &Connection) -> Result<()> {
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM settings WHERE key = 'app_settings'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(raw) = existing else {
+        return Ok(());
+    };
+    let Ok(mut parsed) = serde_json::from_str::<Value>(&raw) else {
+        return Ok(());
+    };
+    let Some(m) = parsed.as_object_mut() else {
+        return Ok(());
+    };
+    let ver = m.get("settings_version").and_then(|v| v.as_i64()).unwrap_or(1);
+    if ver >= 4 {
+        return Ok(());
+    }
+
+    // Hanya migrasikan parameter yang diminta pada prompt v4 jika belum ada atau masih
+    // bernilai default sistem sebelumnya; nilai kustom admin & pengaturan non-AI tetap utuh.
+    if should_migrate_num(m, "vote_window_sec", &[10.0, 15.0]) {
+        m.insert("vote_window_sec".into(), json!(2.5));
+    }
+    if should_migrate_num(m, "threshold_confidence", &[0.50, 0.75, 0.80]) {
+        m.insert("threshold_confidence".into(), json!(0.58));
+    }
+    if should_migrate_num(m, "min_face_size", &[60.0, 72.0, 120.0, 320.0]) {
+        m.insert("min_face_size".into(), json!(95.0));
+    }
+    if !m.contains_key("min_face_size_tracking_px") {
+        let track_val = m
+            .get("min_face_size")
+            .and_then(|v| v.as_f64())
+            .filter(|n| n.is_finite())
+            .map(|n| n.round() as i64)
+            .unwrap_or(95);
+        m.insert("min_face_size_tracking_px".into(), json!(track_val));
+    } else if should_migrate_num(m, "min_face_size_tracking_px", &[60.0, 72.0, 120.0, 320.0]) {
+        m.insert("min_face_size_tracking_px".into(), json!(95));
+    }
+    if !m.contains_key("min_face_size_snapshot_px") {
+        m.insert("min_face_size_snapshot_px".into(), json!(110));
+    }
+    if m.get("max_face_size").and_then(|v| v.as_i64()).unwrap_or(0) <= 0 {
+        m.insert("max_face_size".into(), json!(320));
+    }
+    if should_migrate_num(m, "threshold_recognition", &[0.62, 0.70, 0.75]) {
+        m.insert("threshold_recognition".into(), json!(0.60));
+    }
+    if should_migrate_num(m, "match_margin_min", &[0.08, 0.10, 0.12]) {
+        m.insert("match_margin_min".into(), json!(0.09));
+    }
+    if should_migrate_num(m, "vote_threshold", &[0.62, 0.67]) {
+        m.insert("vote_threshold".into(), json!(0.55));
+    }
+    if should_migrate_num(m, "threshold_clustering", &[0.62, 0.70, 0.73]) {
+        m.insert("threshold_clustering".into(), json!(0.60));
+    }
+    if should_migrate_num(m, "threshold_high_quality", &[0.55, 0.61]) {
+        m.insert("threshold_high_quality".into(), json!(0.55));
+    }
+    if should_migrate_num(m, "threshold_mid_quality", &[0.66, 0.75]) {
+        m.insert("threshold_mid_quality".into(), json!(0.62));
+    }
+    if should_migrate_num(m, "face_maintenance_target", &[0.80]) {
+        m.insert("face_maintenance_target".into(), json!(0.70));
+    }
+    if should_migrate_num(m, "blur_threshold", &[22.0, 40.0, 150.0]) {
+        m.insert("blur_threshold".into(), json!(85.0));
+    }
+    if should_migrate_num(m, "max_yaw_deg", &[20.0, 42.0, 48.0]) {
+        m.insert("max_yaw_deg".into(), json!(25.0));
+    }
+    if should_migrate_num(m, "max_pitch_deg", &[32.0, 40.0]) {
+        m.insert("max_pitch_deg".into(), json!(20.0));
+    }
+    if !m.contains_key("max_roll_deg") {
+        m.insert("max_roll_deg".into(), json!(15.0));
+    }
+    if !m.contains_key("ioi_min_px") {
+        m.insert("ioi_min_px".into(), json!(30.0));
+    }
+    if should_migrate_num(m, "min_snapshot_quality", &[0.50, 0.55, 0.70]) {
+        m.insert("min_snapshot_quality".into(), json!(0.75));
+    }
+    if should_migrate_num(m, "cluster_ready_days", &[1.0]) {
+        m.insert("cluster_ready_days".into(), json!(2));
+    }
+    if should_migrate_num(m, "cluster_delete_days", &[30.0, 180.0]) {
+        m.insert("cluster_delete_days".into(), json!(90));
+    }
+    if should_migrate_num(m, "capture_jpeg_quality", &[86.0, 96.0]) {
+        m.insert("capture_jpeg_quality".into(), json!(92));
+    }
+    m.insert("settings_version".into(), json!(4));
+
+    conn.execute(
+        "UPDATE settings SET value_json = ?1 WHERE key = 'app_settings'",
+        params![serde_json::to_string(&parsed)?],
+    )?;
+    Ok(())
+}
+
 fn clamp_f64_2(v: Option<&Value>, min: f64, max: f64, default: f64) -> f64 {
     let Some(num) = v.and_then(|x| x.as_f64()).filter(|n| n.is_finite()) else {
         return default;
@@ -2283,8 +2441,12 @@ fn normalize_wa_provider(raw: &str) -> &'static str {
 
 pub(crate) fn merge_and_normalize_settings(raw_json: Option<&str>) -> Value {
     let mut base = default_settings_json();
+    let mut has_tracking_override = false;
+    let mut has_min_face_override = false;
     if let Some(txt) = raw_json {
         if let Ok(Value::Object(parsed)) = serde_json::from_str::<Value>(txt) {
+            has_tracking_override = parsed.contains_key("min_face_size_tracking_px");
+            has_min_face_override = parsed.contains_key("min_face_size");
             if let Some(base_map) = base.as_object_mut() {
                 for (k, v) in parsed {
                     base_map.insert(k, v);
@@ -2293,23 +2455,33 @@ pub(crate) fn merge_and_normalize_settings(raw_json: Option<&str>) -> Value {
         }
     }
     if let Some(m) = base.as_object_mut() {
-        let tc = clamp_f64_2(m.get("threshold_confidence"), 0.35, 0.99, 0.50);
-        let mm = clamp_f64_2(m.get("match_margin_min"), 0.0, 0.5, 0.10);
-        let vt = clamp_f64_2(m.get("vote_threshold"), 0.3, 0.95, 0.62);
-        let vw = clamp_i64(m.get("vote_window_sec"), 2, 60, 10);
+        let tc = clamp_f64_2(m.get("threshold_confidence"), 0.35, 0.99, 0.58);
+        let tr = clamp_f64_2(m.get("threshold_recognition"), 0.40, 0.95, 0.60);
+        let tclust = clamp_f64_2(m.get("threshold_clustering"), 0.40, 0.95, 0.60);
+        let mm = clamp_f64_2(m.get("match_margin_min"), 0.0, 0.5, 0.09);
+        let vt = clamp_f64_2(m.get("vote_threshold"), 0.3, 0.95, 0.55);
+        let vw = clamp_f64_2(m.get("vote_window_sec"), 1.0, 60.0, 2.5);
         let thq = clamp_f64_2(m.get("threshold_high_quality"), 0.4, 0.95, 0.55);
-        let tmq = clamp_f64_2(m.get("threshold_mid_quality"), 0.4, 0.99, 0.66);
-        let blur = clamp_i64(m.get("blur_threshold"), 10, 2000, 22);
-        let yaw = clamp_i64(m.get("max_yaw_deg"), 5, 65, 48);
-        let pitch = clamp_i64(m.get("max_pitch_deg"), 5, 65, 40);
+        let tmq = clamp_f64_2(m.get("threshold_mid_quality"), 0.4, 0.99, 0.62);
+        let fmt = clamp_f64_2(m.get("face_maintenance_target"), 0.50, 0.98, 0.70);
+        let blur = clamp_i64(m.get("blur_threshold"), 10, 2000, 85);
+        let yaw = clamp_i64(m.get("max_yaw_deg"), 5, 65, 25);
+        let pitch = clamp_i64(m.get("max_pitch_deg"), 5, 65, 20);
+        let roll = clamp_i64(m.get("max_roll_deg"), 5, 45, 15);
+        let ioi_min = clamp_i64(m.get("ioi_min_px"), 15, 120, 30);
         let bright = clamp_i64(m.get("min_face_brightness"), 16, 120, 24);
-        let msq = clamp_f64_2(m.get("min_snapshot_quality"), 0.50, 0.99, 0.50);
-        let min_fs = clamp_i64(m.get("min_face_size"), 64, 2000, 72);
+        let msq = clamp_f64_2(m.get("min_snapshot_quality"), 0.50, 0.99, 0.75);
+        let min_fs = if has_tracking_override || !has_min_face_override {
+            clamp_i64(m.get("min_face_size_tracking_px"), 64, 2000, 95)
+        } else {
+            clamp_i64(m.get("min_face_size"), 64, 2000, 95)
+        };
+        let min_snap_fs = clamp_i64(m.get("min_face_size_snapshot_px"), 64, 2000, 110);
         let raw_max_fs = m
             .get("max_face_size")
             .and_then(|x| x.as_f64())
             .filter(|n| n.is_finite())
-            .unwrap_or(0.0);
+            .unwrap_or(320.0);
         let max_fs = if raw_max_fs <= 0.0 {
             0
         } else {
@@ -2327,7 +2499,9 @@ pub(crate) fn merge_and_normalize_settings(raw_json: Option<&str>) -> Value {
             let c = raw_cw.clamp(320, 7680);
             if c % 2 == 0 { c } else { c - 1 }
         };
-        let jq = clamp_i64(m.get("capture_jpeg_quality"), 50, 98, 96);
+        let jq = clamp_i64(m.get("capture_jpeg_quality"), 50, 98, 92);
+        let crd = clamp_i64(m.get("cluster_ready_days"), 1, 30, 2);
+        let cdd = clamp_i64(m.get("cluster_delete_days"), 7, 730, 90);
         let brc = clamp_i64(m.get("backup_retention_count"), 1, 5, 2);
         let adaptive = m
             .get("adaptive_threshold_enabled")
@@ -2342,26 +2516,92 @@ pub(crate) fn merge_and_normalize_settings(raw_json: Option<&str>) -> Value {
         );
 
         m.insert("threshold_confidence".into(), json!(tc));
+        m.insert("threshold_recognition".into(), json!(tr));
+        m.insert("threshold_clustering".into(), json!(tclust));
         m.insert("match_margin_min".into(), json!(mm));
         m.insert("vote_threshold".into(), json!(vt));
         m.insert("vote_window_sec".into(), json!(vw));
         m.insert("adaptive_threshold_enabled".into(), json!(adaptive));
         m.insert("threshold_high_quality".into(), json!(thq));
         m.insert("threshold_mid_quality".into(), json!(tmq));
+        m.insert("face_maintenance_target".into(), json!(fmt));
         m.insert("blur_threshold".into(), json!(blur));
         m.insert("max_yaw_deg".into(), json!(yaw));
         m.insert("max_pitch_deg".into(), json!(pitch));
+        m.insert("max_roll_deg".into(), json!(roll));
+        m.insert("ioi_min_px".into(), json!(ioi_min));
         m.insert("min_face_brightness".into(), json!(bright));
         m.insert("debug_detection".into(), json!(debug_det));
         m.insert("min_snapshot_quality".into(), json!(msq));
         m.insert("min_face_size".into(), json!(min_fs as f64));
+        m.insert("min_face_size_tracking_px".into(), json!(min_fs));
+        m.insert("min_face_size_snapshot_px".into(), json!(min_snap_fs));
         m.insert("max_face_size".into(), json!(max_fs));
         m.insert("capture_max_width".into(), json!(cw));
         m.insert("capture_jpeg_quality".into(), json!(jq));
+        m.insert("cluster_ready_days".into(), json!(crd));
+        m.insert("cluster_delete_days".into(), json!(cdd));
         m.insert("backup_retention_count".into(), json!(brc));
         m.insert("wa_provider".into(), json!(prov));
     }
     base
+}
+
+fn read_env_f64(keys: &[&str]) -> Option<f64> {
+    for k in keys {
+        if let Ok(raw) = std::env::var(k) {
+            if let Ok(val) = raw.trim().parse::<f64>() {
+                if val.is_finite() {
+                    return Some(val);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn apply_env_settings_overrides(val: &mut Value) {
+    let Some(m) = val.as_object_mut() else {
+        return;
+    };
+    let mut patched = false;
+    let map_pairs: &[(&[&str], &str)] = &[
+        (&["FACE_VOTE_WINDOW_SEC"], "vote_window_sec"),
+        (&["FACE_DET_CONFIDENCE_MIN", "FACE_THRESHOLD_CONFIDENCE"], "threshold_confidence"),
+        (&["FACE_MIN_SIZE_TRACKING_PX", "FACE_MIN_FACE_SIZE_TRACKING_PX"], "min_face_size_tracking_px"),
+        (&["FACE_MIN_SIZE_SNAPSHOT_PX", "FACE_MIN_FACE_SIZE_SNAPSHOT_PX"], "min_face_size_snapshot_px"),
+        (&["FACE_MAX_SIZE_PX", "FACE_MAX_FACE_SIZE"], "max_face_size"),
+        (&["FACE_SIMILARITY_1N", "FACE_THRESHOLD_RECOGNITION"], "threshold_recognition"),
+        (&["FACE_MARGIN_TOP1_TOP2", "FACE_MATCH_MARGIN_MIN"], "match_margin_min"),
+        (&["FACE_VOTE_SIMILARITY_MIN", "FACE_VOTE_THRESHOLD"], "vote_threshold"),
+        (&["FACE_CLUSTERING_ANON_THRESHOLD", "FACE_THRESHOLD_CLUSTERING"], "threshold_clustering"),
+        (&["FACE_ADAPTIVE_HIGH_Q", "FACE_THRESHOLD_HIGH_QUALITY"], "threshold_high_quality"),
+        (&["FACE_ADAPTIVE_MID_Q", "FACE_THRESHOLD_MID_QUALITY"], "threshold_mid_quality"),
+        (&["FACE_TARGET_MAINTENANCE", "FACE_MAINTENANCE_TARGET"], "face_maintenance_target"),
+        (&["FACE_BLUR_LAPLACIAN_MIN", "FACE_BLUR_THRESHOLD"], "blur_threshold"),
+        (&["FACE_POSE_YAW_MAX", "FACE_MAX_YAW_DEG"], "max_yaw_deg"),
+        (&["FACE_POSE_PITCH_MAX", "FACE_MAX_PITCH_DEG"], "max_pitch_deg"),
+        (&["FACE_POSE_ROLL_MAX", "FACE_MAX_ROLL_DEG"], "max_roll_deg"),
+        (&["FACE_IOI_MIN_PX"], "ioi_min_px"),
+        (&["FACE_MIN_SNAPSHOT_QUALITY"], "min_snapshot_quality"),
+        (&["FACE_READY_MIN_DAYS", "FACE_CLUSTER_READY_DAYS"], "cluster_ready_days"),
+        (&["FACE_ANON_CLUSTER_TTL_DAYS", "FACE_CLUSTER_DELETE_DAYS"], "cluster_delete_days"),
+        (&["FACE_JPEG_QUALITY", "FACE_CAPTURE_JPEG_QUALITY"], "capture_jpeg_quality"),
+    ];
+    for (env_keys, json_key) in map_pairs {
+        if let Some(num) = read_env_f64(env_keys) {
+            m.insert((*json_key).into(), json!(num));
+            if *json_key == "min_face_size_tracking_px" {
+                m.insert("min_face_size".into(), json!(num));
+            }
+            patched = true;
+        }
+    }
+    if patched {
+        if let Ok(raw) = serde_json::to_string(&Value::Object(m.clone())) {
+            *val = merge_and_normalize_settings(Some(&raw));
+        }
+    }
 }
 
 fn compute_dir_bytes(dir: &Path) -> u64 {
@@ -2441,19 +2681,38 @@ mod tests {
         let parsed: Value =
             serde_json::from_str(&serde_json::to_string(&default_settings_json()).unwrap())
                 .unwrap();
-        assert_eq!(parsed["min_face_size"].as_f64(), Some(72.0));
-        assert_eq!(parsed["min_snapshot_quality"].as_f64(), Some(0.50));
+        assert_eq!(parsed["settings_version"].as_i64(), Some(4));
+        assert_eq!(parsed["vote_window_sec"].as_f64(), Some(2.5));
+        assert_eq!(parsed["threshold_confidence"].as_f64(), Some(0.58));
+        assert_eq!(parsed["min_face_size"].as_f64(), Some(95.0));
+        assert_eq!(parsed["min_face_size_tracking_px"].as_i64(), Some(95));
+        assert_eq!(parsed["min_face_size_snapshot_px"].as_i64(), Some(110));
+        assert_eq!(parsed["max_face_size"].as_i64(), Some(320));
+        assert_eq!(parsed["min_snapshot_quality"].as_f64(), Some(0.75));
         assert_eq!(parsed["capture_max_width"].as_i64(), Some(0));
-        assert_eq!(parsed["threshold_recognition"].as_f64(), Some(0.62));
-        assert_eq!(parsed["threshold_clustering"].as_f64(), Some(0.62));
-        assert_eq!(parsed["blur_threshold"].as_f64(), Some(22.0));
-        assert_eq!(parsed["capture_jpeg_quality"].as_i64(), Some(96));
+        assert_eq!(parsed["threshold_recognition"].as_f64(), Some(0.60));
+        assert_eq!(parsed["threshold_clustering"].as_f64(), Some(0.60));
+        assert_eq!(parsed["match_margin_min"].as_f64(), Some(0.09));
+        assert_eq!(parsed["vote_threshold"].as_f64(), Some(0.55));
+        assert_eq!(parsed["threshold_high_quality"].as_f64(), Some(0.55));
+        assert_eq!(parsed["threshold_mid_quality"].as_f64(), Some(0.62));
+        assert_eq!(parsed["face_maintenance_target"].as_f64(), Some(0.70));
+        assert_eq!(parsed["blur_threshold"].as_f64(), Some(85.0));
+        assert_eq!(parsed["max_yaw_deg"].as_f64(), Some(25.0));
+        assert_eq!(parsed["max_pitch_deg"].as_f64(), Some(20.0));
+        assert_eq!(parsed["max_roll_deg"].as_f64(), Some(15.0));
+        assert_eq!(parsed["ioi_min_px"].as_f64(), Some(30.0));
+        assert_eq!(parsed["cluster_ready_days"].as_i64(), Some(2));
+        assert_eq!(parsed["cluster_archive_days"].as_i64(), Some(14));
+        assert_eq!(parsed["cluster_delete_days"].as_i64(), Some(90));
+        assert_eq!(parsed["capture_jpeg_quality"].as_i64(), Some(92));
 
         let normalized = merge_and_normalize_settings(Some(
-            r#"{"min_snapshot_quality":0.30,"min_face_size":32,"capture_max_width":0}"#,
+            r#"{"min_snapshot_quality":0.30,"min_face_size":32,"capture_max_width":0,"vote_window_sec":2.5}"#,
         ));
         assert_eq!(normalized["min_snapshot_quality"].as_f64(), Some(0.50));
         assert_eq!(normalized["min_face_size"].as_f64(), Some(64.0));
+        assert_eq!(normalized["vote_window_sec"].as_f64(), Some(2.5));
         assert_eq!(normalized["capture_max_width"].as_i64(), Some(0));
 
         let normalized_upper =
@@ -2463,7 +2722,7 @@ mod tests {
     }
 
     #[test]
-    fn test_migrate_settings_v2_updates_v1_and_preserves_custom_admin_fields() {
+    fn test_migrate_settings_v4_updates_legacy_and_preserves_custom_admin_fields() {
         let tmp = TempDir::new().unwrap();
         let db_path = tmp.path().join("legacy.sqlite");
         let db = DbPool::open(&db_path).unwrap();
@@ -2472,11 +2731,15 @@ mod tests {
                 "UPDATE settings SET value_json = ?1 WHERE key = 'app_settings'",
                 params![
                     json!({
+                        "settings_version": 3,
                         "school_name": "SMK Custom",
+                        "cutoff_keluar": "17:30:00",
+                        "cluster_archive_days": 21,
                         "min_face_size": 320,
                         "min_snapshot_quality": 0.70,
                         "capture_max_width": 1920,
-                        "vote_window_sec": 15,
+                        "vote_window_sec": 10,
+                        "threshold_recognition": 0.68,
                         "max_face_size": 800,
                         "debug_detection": true,
                         "adaptive_threshold_enabled": true
@@ -2501,12 +2764,16 @@ mod tests {
             })
             .unwrap();
         let val: Value = serde_json::from_str(&raw_after).unwrap();
-        assert_eq!(val["settings_version"].as_i64(), Some(3));
-        assert_eq!(val["min_face_size"].as_f64(), Some(72.0));
-        assert_eq!(val["min_snapshot_quality"].as_f64(), Some(0.50));
-        assert_eq!(val["capture_max_width"].as_i64(), Some(0));
-        // Field yang di-customize admin harus tetap utuh
-        assert_eq!(val["vote_window_sec"].as_i64(), Some(15));
+        assert_eq!(val["settings_version"].as_i64(), Some(4));
+        assert_eq!(val["min_face_size"].as_f64(), Some(95.0));
+        assert_eq!(val["min_face_size_snapshot_px"].as_i64(), Some(110));
+        assert_eq!(val["min_snapshot_quality"].as_f64(), Some(0.75));
+        assert_eq!(val["vote_window_sec"].as_f64(), Some(2.5));
+        assert_eq!(val["blur_threshold"].as_f64(), Some(85.0));
+        // Custom admin tuning & non-prompt settings must stay intact
+        assert_eq!(val["threshold_recognition"].as_f64(), Some(0.68));
+        assert_eq!(val["cluster_archive_days"].as_i64(), Some(21));
+        assert_eq!(val["cutoff_keluar"].as_str(), Some("17:30:00"));
         assert_eq!(val["max_face_size"].as_i64(), Some(800));
         assert_eq!(val["debug_detection"].as_bool(), Some(true));
         assert_eq!(val["school_name"].as_str(), Some("SMK Custom"));

@@ -902,7 +902,7 @@ async fn enroll_student(
     } else {
         let confidence = val_f64(body.get("confidence")).unwrap_or(0.93);
         let face_size_px = val_f64(body.get("faceSizePx")).unwrap_or(210.0);
-        let thresh_conf = settings["threshold_confidence"].as_f64().unwrap_or(0.85);
+        let thresh_conf = settings["threshold_confidence"].as_f64().unwrap_or(0.58);
         if confidence < thresh_conf {
             return json_error(
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -1145,7 +1145,7 @@ async fn compare_face(
         .db
         .get_recognition_settings()
         .unwrap_or_else(|_| json!({}));
-    let threshold = settings["threshold_recognition"].as_f64().unwrap_or(0.68);
+    let threshold = settings["threshold_recognition"].as_f64().unwrap_or(0.60);
     let matched = similarity >= threshold;
 
     Json(json!({

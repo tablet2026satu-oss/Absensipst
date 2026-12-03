@@ -595,7 +595,7 @@ test('pixel capture helpers normalize width, JPEG quality, FFmpeg filter, and de
     computeCalibratedMinFacePx,
   } = await import('./attendanceEngine');
 
-  assert.equal(normalizeMinFaceSize(undefined), 320);
+  assert.equal(normalizeMinFaceSize(undefined), 95);
   assert.equal(normalizeMinFaceSize(10), 16);
   assert.equal(normalizeMinFaceSize(100), 100);
   assert.equal(normalizeMinFaceSize(500), 500);

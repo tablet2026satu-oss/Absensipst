@@ -134,8 +134,8 @@ export function evaluateProductionReadiness(params: {
     {
       id: 'production_hardening',
       number: 6,
-      title: 'Mode Produksi Live, Kuota 10 GB & Backup Awal',
-      description: 'Mode Produksi aktif (tanpa data demo), storage aman < 9 GB, dan backup awal tersedia.',
+      title: 'Mode Produksi Live, Kuota 20 GB & Backup Awal',
+      description: 'Mode Produksi aktif (tanpa data demo), storage aman < 18 GB (90%), dan backup awal tersedia.',
       done: productionHardeningReady,
       summary: `${db.settings.production_mode ? 'Mode Produksi AKTIF' : 'Masih Mode Demo'} · ${backupCount} backup tersimpan`,
       actionTab: 'settings',

@@ -174,7 +174,7 @@ export const ProductionSetupView: React.FC<ProductionSetupViewProps> = ({
               </h2>
             </div>
             <p className="text-xs text-slate-600">
-              Ikuti 6 langkah di bawah untuk memastikan seluruh sistem — database siswa, kamera CCTV RTSP, AI wajah, jadwal, WhatsApp orang tua, serta batas storage 10 GB — berjalan otomatis di produksi.
+              Ikuti 6 langkah di bawah untuk memastikan seluruh sistem — database siswa, kamera CCTV RTSP, AI wajah, jadwal, WhatsApp orang tua, serta batas storage 20 GB — berjalan otomatis di produksi.
             </p>
           </div>
           <div className="text-right shrink-0">
@@ -210,7 +210,7 @@ export const ProductionSetupView: React.FC<ProductionSetupViewProps> = ({
             </div>
           </div>
           <div>
-            <div className="text-slate-500">Storage Data (Max 10 GB)</div>
+            <div className="text-slate-500">Storage Data (Max 20 GB)</div>
             <div className="font-semibold font-mono tabular-nums text-slate-900 mt-0.5">
               {usedMb < 1024 ? `${usedMb} MB` : `${usedGb} GB`} ({storagePct}%)
             </div>
@@ -498,7 +498,7 @@ export const ProductionSetupView: React.FC<ProductionSetupViewProps> = ({
               }}
               className="w-full inline-flex items-center justify-between px-3.5 py-2 text-xs font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 rounded-md"
             >
-              <span>Jalankan Pembersihan Storage (Cap 10 GB)</span>
+              <span>Jalankan Pembersihan Storage (Cap 20 GB)</span>
               <RefreshCw className="w-3.5 h-3.5 text-slate-600" />
             </button>
           </div>

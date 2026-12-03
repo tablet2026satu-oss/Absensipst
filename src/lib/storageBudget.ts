@@ -7,13 +7,13 @@ import type {
   Visitor,
 } from '../types';
 
-export const TOTAL_STORAGE_LIMIT_BYTES = 10 * 1024 * 1024 * 1024; // 10 GB hard cap
-export const STORAGE_SOFT_TARGET_BYTES = 8 * 1024 * 1024 * 1024; // 8.0 GB target
-export const STORAGE_EMERGENCY_TRIM_BYTES = 9 * 1024 * 1024 * 1024; // 9.0 GB emergency threshold
+export const TOTAL_STORAGE_LIMIT_BYTES = 20 * 1024 * 1024 * 1024; // 20 GB hard cap
+export const STORAGE_SOFT_TARGET_BYTES = 16 * 1024 * 1024 * 1024; // 16.0 GB (80% alert watermark)
+export const STORAGE_EMERGENCY_TRIM_BYTES = 18 * 1024 * 1024 * 1024; // 18.0 GB (90% stop new snapshot watermark)
 
-export const SNAPSHOTS_MAX_BYTES = Math.round(4.5 * 1024 * 1024 * 1024); // 4.5 GB max snapshots
+export const SNAPSHOTS_MAX_BYTES = 12 * 1024 * 1024 * 1024; // 12 GB max snapshots
 export const TTS_CACHE_MAX_BYTES = 120 * 1024 * 1024; // 120 MB
-export const BACKUPS_MAX_BYTES = 200 * 1024 * 1024; // 200 MB
+export const BACKUPS_MAX_BYTES = 400 * 1024 * 1024; // 400 MB
 export const LOGS_MAX_BYTES = 5 * 1024 * 1024; // 5 MB across .log files
 export const SQLITE_WAL_MAX_BYTES = 8 * 1024 * 1024; // 8 MB WAL limit
 
@@ -362,23 +362,25 @@ export function computeStorageBudgetStatus(breakdown: StorageBreakdown): {
   usedPct: number;
   remainingBytes: number;
   level: 'NORMAL' | 'WARNING' | 'CRITICAL';
+  diskAlert80: boolean;
+  snapshotsPaused90: boolean;
   needsEmergencyTrim: boolean;
 } {
   const totalBytes = Math.max(0, breakdown.total_bytes);
-  const usedPct = Math.min(100, Math.round((totalBytes / TOTAL_STORAGE_LIMIT_BYTES) * 1000) / 10);
-  const remainingBytes = Math.max(0, TOTAL_STORAGE_LIMIT_BYTES - totalBytes);
-  const level =
-    totalBytes >= STORAGE_EMERGENCY_TRIM_BYTES
-      ? 'CRITICAL'
-      : totalBytes >= 7 * 1024 * 1024 * 1024
-        ? 'WARNING'
-        : 'NORMAL';
+  const limitBytes = breakdown.limit_bytes && breakdown.limit_bytes > 0 ? breakdown.limit_bytes : TOTAL_STORAGE_LIMIT_BYTES;
+  const usedPct = Math.min(100, Math.round((totalBytes / limitBytes) * 1000) / 10);
+  const remainingBytes = Math.max(0, limitBytes - totalBytes);
+  const diskAlert80 = breakdown.disk_alert_80 ?? totalBytes >= limitBytes * 0.8;
+  const snapshotsPaused90 = breakdown.snapshots_paused_90 ?? totalBytes >= limitBytes * 0.9;
+  const level = snapshotsPaused90 ? 'CRITICAL' : diskAlert80 ? 'WARNING' : 'NORMAL';
   return {
     totalBytes,
-    limitBytes: TOTAL_STORAGE_LIMIT_BYTES,
+    limitBytes,
     usedPct,
     remainingBytes,
     level,
-    needsEmergencyTrim: totalBytes >= STORAGE_EMERGENCY_TRIM_BYTES,
+    diskAlert80,
+    snapshotsPaused90,
+    needsEmergencyTrim: snapshotsPaused90,
   };
 }

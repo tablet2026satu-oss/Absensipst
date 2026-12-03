@@ -2,7 +2,8 @@ import React, { useState } from 'react';
 import { Activity, AlertTriangle, BarChart3, CheckCheck, ExternalLink, HardDrive, RefreshCw, ShieldCheck, Trash2 } from 'lucide-react';
 import { describeCaptureResolutionMode, getJakartaNowParts, summarizeEmbeddingDimensions } from '../lib/attendanceEngine';
 import { buildDailyAttendanceTrend } from '../lib/attendanceTrend';
-import type { AppDatabase, WorkerStatusResponse } from '../types';
+import { TOTAL_STORAGE_LIMIT_BYTES, computeStorageBudgetStatus } from '../lib/storageBudget';
+import type { AppDatabase, StorageBreakdown, WorkerStatusResponse } from '../types';
 
 interface DashboardViewProps {
   db: AppDatabase;
@@ -43,15 +44,29 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const pendingClusters = db.anonymous_clusters.filter((c) => c.status === 'PENDING').length;
 
   const totalUsedBytes = workerStatus?.storage_breakdown?.total_bytes ?? db.storage_bytes_simulated;
-  const storageGb = Math.round((totalUsedBytes / (1024 * 1024 * 1024)) * 100) / 100;
-  const storageMb = Math.round((totalUsedBytes / (1024 * 1024)) * 100) / 100;
-  const storagePct = Math.min(100, Math.round((totalUsedBytes / (10 * 1024 * 1024 * 1024)) * 1000) / 10);
+  const effectiveBreakdown: StorageBreakdown = workerStatus?.storage_breakdown ?? {
+    sqlite_bytes: 0,
+    wal_bytes: 0,
+    snapshots_bytes: totalUsedBytes,
+    backups_bytes: 0,
+    tts_cache_bytes: 0,
+    logs_bytes: 0,
+    other_bytes: 0,
+    total_bytes: totalUsedBytes,
+    limit_bytes: TOTAL_STORAGE_LIMIT_BYTES,
+    rows: { attendance_logs: 0, wa_queue: 0, notifications: 0, guest_access_logs: 0, auth_sessions: 0 },
+  };
+  const budget = computeStorageBudgetStatus(effectiveBreakdown);
+  const limitGb = Math.round((budget.limitBytes / (1024 * 1024 * 1024)) * 100) / 100;
+  const storageGb = Math.round((budget.totalBytes / (1024 * 1024 * 1024)) * 100) / 100;
+  const storageMb = Math.round((budget.totalBytes / (1024 * 1024)) * 100) / 100;
+  const storagePct = budget.usedPct;
   const storageTone =
-    storageGb < 7
-      ? { bar: 'bg-emerald-600', text: 'text-emerald-700', label: 'Normal (< 7 GB)' }
-      : storageGb <= 9
-        ? { bar: 'bg-amber-500', text: 'text-amber-700', label: 'Peringatan (7–9 GB)' }
-        : { bar: 'bg-red-600', text: 'text-red-700', label: 'Kritis (> 9 GB)' };
+    budget.level === 'NORMAL'
+      ? { bar: 'bg-emerald-600', text: 'text-emerald-700', label: 'Normal (< 80%)', fill: '#059669' }
+      : budget.level === 'WARNING'
+        ? { bar: 'bg-amber-500', text: 'text-amber-700', label: 'Peringatan (>= 80% / 16 GB)', fill: '#d97706' }
+        : { bar: 'bg-red-600', text: 'text-red-700', label: 'Kritis (>= 90% Snapshot Dijeda)', fill: '#dc2626' };
 
   const unreadNotifs = db.notifications.filter((n) => !n.is_read);
   const waPending = db.wa_queue.filter((q) => q.status === 'PENDING').length;
@@ -550,7 +565,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </div>
 
         <div className="text-[11px] text-slate-500">
-          Kebijakan Deteksi: <strong>Kacamata</strong> didukung otomatis (threshold 0.70); <strong>masker penutup hidung/mulut</strong> ditolak di gerbang (<span className="font-mono">DROP:landmark</span>).
+          Kebijakan Deteksi: <strong>Kacamata</strong> didukung otomatis (threshold {Number(db.settings.threshold_recognition ?? 0.6).toFixed(2)}); <strong>masker penutup hidung/mulut</strong> ditolak di gerbang (<span className="font-mono">DROP:landmark</span>).
         </div>
 
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-2 border-t border-slate-100 text-xs">
@@ -643,8 +658,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <div className="flex items-center justify-between text-xs">
               <h3 className="font-semibold text-slate-800">Statistik Quality Gate Pre-Embedding (Per 5 Menit)</h3>
               <span className="text-[11px] text-slate-500">
-                Blur Min: <strong className="font-mono">{db.settings.blur_threshold ?? 100}</strong> · Yaw/Pitch:{' '}
-                <strong className="font-mono">{db.settings.max_yaw_deg ?? 30}°/{db.settings.max_pitch_deg ?? 25}°</strong>
+                Blur Min: <strong className="font-mono">{db.settings.blur_threshold ?? 85}</strong> · Yaw/Pitch:{' '}
+                <strong className="font-mono">{db.settings.max_yaw_deg ?? 25}°/{db.settings.max_pitch_deg ?? 20}°</strong>
               </span>
             </div>
             <div tabIndex={0} role="region" aria-label="Statistik Quality Gate per Kamera" className="table-wrapper">
@@ -693,7 +708,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           <div className="flex items-center justify-between gap-4 mb-4">
             <div className="flex items-center gap-2.5">
               <HardDrive className="w-4 h-4 text-slate-500" />
-              <h2 className="text-sm font-semibold text-slate-900">Manajemen Storage (Batas Maks 10 GB)</h2>
+              <h2 className="text-sm font-semibold text-slate-900">Manajemen Storage (Batas Maks {limitGb} GB)</h2>
             </div>
             <button
               type="button"
@@ -704,13 +719,27 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               Bersihkan Sekarang
             </button>
           </div>
+          {(budget.snapshotsPaused90 || budget.diskAlert80) && (
+            <div
+              role="alert"
+              className={`mb-3 rounded-md border px-3 py-2 text-xs ${
+                budget.snapshotsPaused90
+                  ? 'bg-red-50 border-red-200 text-red-900'
+                  : 'bg-amber-50 border-amber-200 text-amber-900'
+              }`}
+            >
+              {budget.snapshotsPaused90
+                ? 'Disk >= 90% (18 GB): penyimpanan file snapshot baru dijeda sementara, pencatatan absensi siswa tetap berjalan normal. Jalankan pembersihan storage.'
+                : 'Peringatan Disk >= 80% (16 GB): kapasitas mendekati batas. Pembersihan harian dan trash 7 hari akan memangkas file lama.'}
+            </div>
+          )}
           <div className="flex items-baseline justify-between mb-2">
             <span className={`text-xl font-bold font-mono tabular-nums ${storageTone.text}`}>
               {storageGb.toFixed(2)} GB
               {storageGb < 0.1 && (
                 <span className="ml-1.5 text-xs font-semibold text-slate-500">({storageMb.toFixed(2)} MB)</span>
               )}{' '}
-              / 10.00 GB
+              / {limitGb.toFixed(2)} GB
             </span>
             <span className={`text-xs font-medium ${storageTone.text}`}>
               {storageTone.label} · {storagePct}%
@@ -719,14 +748,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           <progress
             max={100}
             value={storagePct}
-            aria-label={`Penggunaan storage ${storageGb.toFixed(2)} GB dari 10 GB`}
+            aria-label={`Penggunaan storage ${storageGb.toFixed(2)} GB dari ${limitGb} GB`}
             style={{
-              ['--progress-fill' as string]: storageGb < 7 ? '#059669' : storageGb <= 9 ? '#d97706' : '#dc2626',
+              ['--progress-fill' as string]: storageTone.fill,
             }}
             className="storage-progress"
           />
           <p className="text-xs text-slate-500 mt-3">
-            Batas keras 10 GB: Snapshot maks 4.5 GB (scan foto 3 hari, cluster maks 5 foto, no Base64 DB), Cache TTS 120 MB, Backup 200 MB, File Log maks 1 MB, serta auto-VACUUM SQLite.
+            Batas keras {limitGb} GB: Alert 80% ({(limitGb * 0.8).toFixed(0)} GB), stop snapshot baru di 90% ({(limitGb * 0.9).toFixed(0)} GB), retensi trash 7 hari, serta pembersihan harian orphan &amp; TTL anonim 90 hari.
           </p>
           {workerStatus?.storage_breakdown && (
             <div className="mt-3 pt-3 border-t border-slate-100 grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">

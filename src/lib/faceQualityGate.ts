@@ -46,12 +46,12 @@ export interface FaceQualityGateConfig {
 }
 
 export const DEFAULT_QUALITY_GATE_CONFIG: FaceQualityGateConfig = {
-  threshold_confidence: 0.60,
-  min_face_size: 60,
-  max_face_size: 0,
-  blur_threshold: 100,
-  max_yaw_deg: 30,
-  max_pitch_deg: 25,
+  threshold_confidence: 0.58,
+  min_face_size: 95,
+  max_face_size: 320,
+  blur_threshold: 85,
+  max_yaw_deg: 25,
+  max_pitch_deg: 20,
 };
 
 /**
@@ -686,9 +686,9 @@ export interface AdaptiveThresholdDecision {
 /**
  * Adaptive threshold berdasar quality_score:
  * - quality_score < 0.70 -> reject (terlalu rendah)
- * - adaptive_threshold_enabled = false -> pakai threshold_recognition (default 0.70)
- * - quality_score >= 0.85 -> threshold_high_quality (default 0.60)
- * - 0.70 <= quality_score < 0.85 -> threshold_mid_quality (default 0.75)
+ * - adaptive_threshold_enabled = false -> pakai threshold_recognition (default 0.60)
+ * - quality_score >= 0.85 -> threshold_high_quality (default 0.55)
+ * - 0.70 <= quality_score < 0.85 -> threshold_mid_quality (default 0.62)
  */
 export function resolveAdaptiveRecognitionThreshold(
   qualityScore: number,
@@ -702,18 +702,18 @@ export function resolveAdaptiveRecognitionThreshold(
   if (!enabled) {
     const base = Number.isFinite(Number(config?.threshold_recognition))
       ? Number(config?.threshold_recognition)
-      : 0.7;
+      : 0.6;
     return { allowed: true, effectiveThreshold: base, band: 'fixed' };
   }
   if (q >= 0.85) {
     const highT = Number.isFinite(Number(config?.threshold_high_quality))
       ? Number(config?.threshold_high_quality)
-      : 0.6;
+      : 0.55;
     return { allowed: true, effectiveThreshold: highT, band: 'high_quality' };
   }
   const midT = Number.isFinite(Number(config?.threshold_mid_quality))
     ? Number(config?.threshold_mid_quality)
-    : 0.75;
+    : 0.62;
   return { allowed: true, effectiveThreshold: midT, band: 'mid_quality' };
 }
 
@@ -732,31 +732,127 @@ export function computeBoxIoU(a: BBoxXYXY, b: BBoxXYXY): number {
   return union > 0 ? inter / union : 0;
 }
 
-export interface DetectorTileRect {
-  x: number;
-  y: number;
-  w: number;
-  h: number;
+export interface ScrfdLetterboxPlan {
+  targetSize: number;
+  scaledWidth: number;
+  scaledHeight: number;
+  scale: number;
+  padBottom: number;
+  padRight: number;
 }
 
 /**
- * Membagi frame lebar (> 768px) menjadi 2 tile horizontal overlapping (58% lebar, ~16% overlap tengah)
- * agar rasio tile mendekati 1:1 dan wajah kecil CCTV (45-80px) tidak hilang saat BlazeFace resize ke 128x128.
+ * Hitung dimensi letterbox SCRFD (preserve aspect ratio, tidak pernah stretch).
+ * Untuk 1920x1080 dengan targetSize=640 menghasilkan scaledWidth=640, scaledHeight=360, padBottom=280.
  */
-export function buildDetectorTiles(frameWidth: number, frameHeight: number): DetectorTileRect[] {
-  const w = Math.max(1, Math.round(frameWidth));
-  const h = Math.max(1, Math.round(frameHeight));
-  if (w <= 768) {
-    return [{ x: 0, y: 0, w, h }];
+export function computeScrfdLetterboxSize(
+  srcWidth: number,
+  srcHeight: number,
+  targetSize = 640
+): ScrfdLetterboxPlan {
+  const w = Math.max(1, Math.round(srcWidth));
+  const h = Math.max(1, Math.round(srcHeight));
+  const t = Math.max(64, Math.round(targetSize));
+  const scale = t / Math.max(w, h);
+  const scaledWidth = Math.max(1, Math.min(t, Math.round(w * scale)));
+  const scaledHeight = Math.max(1, Math.min(t, Math.round(h * scale)));
+  return {
+    targetSize: t,
+    scaledWidth,
+    scaledHeight,
+    scale,
+    padRight: Math.max(0, t - scaledWidth),
+    padBottom: Math.max(0, t - scaledHeight),
+  };
+}
+
+export interface RoiCropRect {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * Crop ROI selektif ±300x400 px di sekitar bbox tracklet untuk pass SCRFD 320.
+ */
+export function computeRoiCropRect(
+  bbox: BBoxXYXY,
+  frameWidth: number,
+  frameHeight: number,
+  halfW = 300,
+  halfH = 400
+): RoiCropRect {
+  const fw = Math.max(1, Math.round(frameWidth));
+  const fh = Math.max(1, Math.round(frameHeight));
+  const cx = (bbox.x1 + bbox.x2) * 0.5;
+  const cy = (bbox.y1 + bbox.y2) * 0.5;
+  const x1 = Math.max(0, Math.min(fw - 1, Math.floor(cx - halfW)));
+  const y1 = Math.max(0, Math.min(fh - 1, Math.floor(cy - halfH)));
+  const x2 = Math.max(x1 + 1, Math.min(fw, Math.ceil(cx + halfW)));
+  const y2 = Math.max(y1 + 1, Math.min(fh, Math.ceil(cy + halfH)));
+  return {
+    x1,
+    y1,
+    x2,
+    y2,
+    width: x2 - x1,
+    height: y2 - y1,
+  };
+}
+
+export interface SnapshotGateInput {
+  fromRoiPass: boolean;
+  faceHeightPx: number;
+  ioiPx: number;
+  qualityScore: number;
+  blurVariance: number;
+  yawDeg: number;
+  pitchDeg: number;
+  rollDeg: number;
+  minFaceHeightSnapshotPx?: number;
+  ioiMinPx?: number;
+  minSnapshotQuality?: number;
+  blurThreshold?: number;
+  maxYawDeg?: number;
+  maxPitchDeg?: number;
+  maxRollDeg?: number;
+}
+
+export function evaluateSnapshotGateCandidate(
+  input: SnapshotGateInput
+): { passed: boolean; reason: string | null } {
+  const minFaceH = input.minFaceHeightSnapshotPx ?? 110;
+  const minIoi = input.ioiMinPx ?? 30;
+  const minQ = input.minSnapshotQuality ?? 0.75;
+  const minBlur = input.blurThreshold ?? 85;
+  const maxYaw = input.maxYawDeg ?? 25;
+  const maxPitch = input.maxPitchDeg ?? 20;
+  const maxRoll = input.maxRollDeg ?? 15;
+
+  if (!input.fromRoiPass) return { passed: false, reason: 'not_from_roi_pass' };
+  if (!Number.isFinite(input.faceHeightPx) || input.faceHeightPx < minFaceH) {
+    return { passed: false, reason: 'face_height_below_snapshot_min' };
   }
-  const tileW = Math.min(w, Math.max(320, Math.round(w * 0.58)));
-  if (tileW >= w) {
-    return [{ x: 0, y: 0, w, h }];
+  if (!Number.isFinite(input.ioiPx) || input.ioiPx < minIoi) {
+    return { passed: false, reason: 'ioi_below_min' };
   }
-  return [
-    { x: 0, y: 0, w: tileW, h },
-    { x: w - tileW, y: 0, w: tileW, h },
-  ];
+  if (!Number.isFinite(input.qualityScore) || input.qualityScore < minQ) {
+    return { passed: false, reason: 'quality_below_min' };
+  }
+  if (!Number.isFinite(input.blurVariance) || input.blurVariance < minBlur) {
+    return { passed: false, reason: 'blur_below_min' };
+  }
+  if (
+    Math.abs(input.yawDeg) > maxYaw ||
+    Math.abs(input.pitchDeg) > maxPitch ||
+    Math.abs(input.rollDeg) > maxRoll
+  ) {
+    return { passed: false, reason: 'pose_out_of_range' };
+  }
+  return { passed: true, reason: null };
 }
 
 export function dedupeByIoU<T extends { bbox: BBoxXYXY; confidence: number }>(
@@ -857,6 +953,7 @@ export class IoUFaceTracker {
 
 export interface VoteEntry {
   timestampMs: number;
+  frameId: number;
   studentId: number;
   similarity: number;
 }
@@ -872,7 +969,8 @@ export interface VoteDecision {
 /**
  * Multi-frame voting buffer per track_id:
  * Siswa baru di-dispatch ke face_event setelah >= minVotes (default 2) match konsisten
- * dalam voteWindowSec (default 10s) dengan similarity >= voteThreshold (default 0.65).
+ * dari frame BERBEDA (distinct frameId) dalam voteWindowSec (default 2.5s)
+ * dengan similarity >= voteThreshold (default 0.55).
  */
 export class TrackVoteBuffer {
   private buffer = new Map<number, VoteEntry[]>();
@@ -882,6 +980,7 @@ export class TrackVoteBuffer {
     studentId: number | null;
     similarity: number;
     nowMs: number;
+    frameId?: number;
     voteThreshold?: number;
     voteWindowSec?: number;
     minVotes?: number;
@@ -891,12 +990,13 @@ export class TrackVoteBuffer {
       studentId,
       similarity,
       nowMs,
-      voteThreshold = 0.65,
-      voteWindowSec = 10,
+      frameId = nowMs,
+      voteThreshold = 0.55,
+      voteWindowSec = 2.5,
       minVotes = 2,
     } = params;
 
-    const windowMs = Math.max(1000, voteWindowSec * 1000);
+    const windowMs = Math.max(500, voteWindowSec * 1000);
     const prev = this.buffer.get(trackId) ?? [];
     const active = prev.filter((e) => nowMs - e.timestampMs <= windowMs);
 
@@ -918,16 +1018,25 @@ export class TrackVoteBuffer {
       };
     }
 
-    active.push({ timestampMs: nowMs, studentId, similarity });
+    const existingSameFrame = active.find((e) => e.frameId === frameId);
+    if (existingSameFrame) {
+      if (similarity > existingSameFrame.similarity) {
+        existingSameFrame.studentId = studentId;
+        existingSameFrame.similarity = similarity;
+      }
+    } else {
+      active.push({ timestampMs: nowMs, frameId, studentId, similarity });
+    }
+
     const sameStudentVotes = active.filter((e) => e.studentId === studentId);
-    if (sameStudentVotes.length >= minVotes) {
-      // Reset buffer track setelah dispatch terkonfirmasi
+    const distinctFrames = new Set(sameStudentVotes.map((e) => e.frameId)).size;
+    if (distinctFrames >= minVotes) {
       this.buffer.delete(trackId);
       return {
         shouldDispatch: true,
         studentId,
         similarity,
-        voteCount: sameStudentVotes.length,
+        voteCount: distinctFrames,
         reason: 'confirmed',
       };
     }
@@ -937,13 +1046,13 @@ export class TrackVoteBuffer {
       shouldDispatch: false,
       studentId,
       similarity,
-      voteCount: sameStudentVotes.length,
+      voteCount: distinctFrames,
       reason: 'awaiting_second_vote',
     };
   }
 
-  clearExpired(nowMs: number, voteWindowSec = 10): void {
-    const windowMs = Math.max(1000, voteWindowSec * 1000);
+  clearExpired(nowMs: number, voteWindowSec = 2.5): void {
+    const windowMs = Math.max(500, voteWindowSec * 1000);
     for (const [tid, entries] of this.buffer.entries()) {
       const kept = entries.filter((e) => nowMs - e.timestampMs <= windowMs);
       if (kept.length === 0) this.buffer.delete(tid);

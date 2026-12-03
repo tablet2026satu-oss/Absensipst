@@ -17,8 +17,8 @@ use crate::{
     },
     config::now_epoch_ms,
     db::{
-        encode_embedding_blob, merge_and_normalize_settings, read_jurusans_conn,
-        read_kelas_conn, read_student_by_id_tx, DbOpError, DbPool,
+        apply_env_settings_overrides, encode_embedding_blob, merge_and_normalize_settings,
+        read_jurusans_conn, read_kelas_conn, read_student_by_id_tx, DbOpError, DbPool,
     },
 };
 
@@ -530,7 +530,7 @@ impl DbPool {
                 .unwrap_or_else(|| "BOTH".to_string());
 
             let settings = load_settings_tx(&tx)?;
-            let threshold_conf = settings["threshold_confidence"].as_f64().unwrap_or(0.60);
+            let threshold_conf = settings["threshold_confidence"].as_f64().unwrap_or(0.58);
             if confidence < threshold_conf {
                 return Ok(SimulateOutcome::Ignored {
                     reason: format!(
@@ -546,11 +546,11 @@ impl DbPool {
                 0.89,
                 0.92,
                 settings["weight_confidence"].as_f64().unwrap_or(0.30),
-                settings["weight_size"].as_f64().unwrap_or(0.25),
-                settings["weight_sharpness"].as_f64().unwrap_or(0.25),
+                settings["weight_size"].as_f64().unwrap_or(0.20),
+                settings["weight_sharpness"].as_f64().unwrap_or(0.30),
                 settings["weight_frontal"].as_f64().unwrap_or(0.20),
             );
-            let min_q = settings["min_snapshot_quality"].as_f64().unwrap_or(0.70);
+            let min_q = settings["min_snapshot_quality"].as_f64().unwrap_or(0.75);
             let (passed, threshold_q) = passes_snapshot_quality_threshold(q_score, min_q);
             if !passed {
                 return Ok(SimulateOutcome::Ignored {
@@ -599,7 +599,7 @@ impl DbPool {
                     let new_hits = hit_count + 1;
                     let new_best_q = if q_score > best_q { q_score } else { best_q };
                     let ready_hits = settings["cluster_ready_hits"].as_i64().unwrap_or(5);
-                    let ready_days = settings["cluster_ready_days"].as_i64().unwrap_or(1);
+                    let ready_days = settings["cluster_ready_days"].as_i64().unwrap_or(2);
                     let promoted = status == "PENDING"
                         && !best_snap.is_empty()
                         && new_hits >= ready_hits
@@ -768,7 +768,7 @@ impl DbPool {
             }
 
             // Continuous face maintenance
-            let target = settings["face_maintenance_target"].as_f64().unwrap_or(0.80);
+            let target = settings["face_maintenance_target"].as_f64().unwrap_or(0.70);
             let prev_quality = student.embedding_quality_score;
             let quality_improved = q_score > prev_quality;
             let still_training = prev_quality < target && q_score >= 0.65;
@@ -1361,7 +1361,9 @@ pub(crate) fn load_settings_tx(conn: &Connection) -> anyhow::Result<Value> {
             |r| r.get(0),
         )
         .optional()?;
-    Ok(merge_and_normalize_settings(raw.as_deref()))
+    let mut normalized = merge_and_normalize_settings(raw.as_deref());
+    apply_env_settings_overrides(&mut normalized);
+    Ok(normalized)
 }
 
 pub(crate) fn read_schedules_tx(conn: &Connection) -> rusqlite::Result<Vec<ScheduleRecord>> {

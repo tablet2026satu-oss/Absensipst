@@ -5,15 +5,17 @@ import {
   IoUFaceTracker,
   TrackVoteBuffer,
   applySimilarityTransformPoint,
-  buildDetectorTiles,
   computeDropRatio,
   computeExpandedPortraitCrop,
   computeLaplacianVarianceGray,
+  computeRoiCropRect,
+  computeScrfdLetterboxSize,
   dedupeByIoU,
   DEFAULT_QUALITY_GATE_CONFIG,
   estimatePoseDegFrom5Pts,
   estimateSimilarityTransform2D,
   evaluatePreEmbeddingGates,
+  evaluateSnapshotGateCandidate,
   isCameraDropAlert,
   laplacianToSharpnessNorm,
   rankFacesLargestAndBest,
@@ -371,16 +373,23 @@ test('Overhead CCTV noseRatio (1.65) lolos validasi landmark, sementara rasio ek
   assert.equal(bad.reason, 'proportion_out_of_range');
 });
 
-test('buildDetectorTiles & dedupeByIoU memecah frame HD menjadi 2 tile overlapping dan menggabungkan duplikat tengah', () => {
-  const smallTiles = buildDetectorTiles(640, 480);
-  assert.equal(smallTiles.length, 1);
+test('computeScrfdLetterboxSize mempertahankan rasio aspek tanpa stretch dan computeRoiCropRect membatasi crop ke frame', () => {
+  const lb = computeScrfdLetterboxSize(1920, 1080, 640);
+  assert.equal(lb.scaledWidth, 640);
+  assert.equal(lb.scaledHeight, 360);
+  assert.equal(lb.padRight, 0);
+  assert.equal(lb.padBottom, 280);
+  assert.ok(Math.abs(lb.scaledWidth / lb.scaledHeight - 1920 / 1080) < 0.01);
 
-  const hdTiles = buildDetectorTiles(1280, 720);
-  assert.equal(hdTiles.length, 2);
-  assert.equal(hdTiles[0].x, 0);
-  assert.equal(hdTiles[1].x + hdTiles[1].w, 1280);
-  // Pastikan ada overlap di tengah agar wajah tepat di tengah tidak terpotong
-  assert.ok(hdTiles[0].w > hdTiles[1].x + 120);
+  const roiCorner = computeRoiCropRect({ x1: 20, y1: 15, x2: 120, y2: 135 }, 1920, 1080, 300, 400);
+  assert.equal(roiCorner.x1, 0);
+  assert.equal(roiCorner.y1, 0);
+  assert.equal(roiCorner.x2, 370);
+  assert.equal(roiCorner.y2, 475);
+
+  const roiCenter = computeRoiCropRect({ x1: 900, y1: 450, x2: 1020, y2: 590 }, 1920, 1080, 300, 400);
+  assert.equal(roiCenter.width, 600);
+  assert.equal(roiCenter.height, 800);
 
   const merged = dedupeByIoU(
     [
@@ -393,6 +402,72 @@ test('buildDetectorTiles & dedupeByIoU memecah frame HD menjadi 2 tile overlappi
   assert.equal(merged.length, 2);
   assert.equal(merged[0].confidence, 0.86);
   assert.equal(merged[1].confidence, 0.81);
+});
+
+test('evaluateSnapshotGateCandidate wajib memakai face_h dari ROI pass, IOI >= 30px, blur >= 85, dan pose terkontrol', () => {
+  const fullFrameRejected = evaluateSnapshotGateCandidate({
+    fromRoiPass: false,
+    faceHeightPx: 145,
+    ioiPx: 42,
+    qualityScore: 0.88,
+    blurVariance: 120,
+    yawDeg: 5,
+    pitchDeg: 4,
+    rollDeg: 2,
+  });
+  assert.equal(fullFrameRejected.passed, false);
+  assert.equal(fullFrameRejected.reason, 'not_from_roi_pass');
+
+  const roiSmallFaceRejected = evaluateSnapshotGateCandidate({
+    fromRoiPass: true,
+    faceHeightPx: 104,
+    ioiPx: 36,
+    qualityScore: 0.85,
+    blurVariance: 110,
+    yawDeg: 5,
+    pitchDeg: 4,
+    rollDeg: 2,
+  });
+  assert.equal(roiSmallFaceRejected.passed, false);
+  assert.equal(roiSmallFaceRejected.reason, 'face_height_below_snapshot_min');
+
+  const roiPassed = evaluateSnapshotGateCandidate({
+    fromRoiPass: true,
+    faceHeightPx: 128,
+    ioiPx: 38,
+    qualityScore: 0.82,
+    blurVariance: 95,
+    yawDeg: 18,
+    pitchDeg: -14,
+    rollDeg: 8,
+  });
+  assert.equal(roiPassed.passed, true);
+
+  const voter = new TrackVoteBuffer();
+  const sameFrame1 = voter.recordAndEvaluate({
+    trackId: 9,
+    studentId: 12,
+    similarity: 0.62,
+    nowMs: 1000,
+    frameId: 10,
+  });
+  assert.equal(sameFrame1.shouldDispatch, false);
+  const sameFrameDup = voter.recordAndEvaluate({
+    trackId: 9,
+    studentId: 12,
+    similarity: 0.64,
+    nowMs: 1050,
+    frameId: 10,
+  });
+  assert.equal(sameFrameDup.shouldDispatch, false);
+  const diffFrame2 = voter.recordAndEvaluate({
+    trackId: 9,
+    studentId: 12,
+    similarity: 0.61,
+    nowMs: 1600,
+    frameId: 12,
+  });
+  assert.equal(diffFrame2.shouldDispatch, true);
 });
 
 test('IoUFaceTracker menjaga trackId yang sama saat siswa berjalan cepat antar frame dan kalibrasi sharpness >= 140', () => {

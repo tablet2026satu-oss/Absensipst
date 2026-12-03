@@ -24,7 +24,7 @@ export const FaceReviewView: React.FC<FaceReviewViewProps> = ({
     initialIndex: number;
   } | null>(null);
   const pending = db.face_update_reviews.filter((r) => r.status === 'PENDING');
-  const targetScore = db.settings.face_maintenance_target ?? 0.80;
+  const targetScore = db.settings.face_maintenance_target ?? 0.70;
   const targetPct = Math.round(targetScore * 100);
   const enrolledStudents = db.students.filter((s) => Array.isArray(s.embedding) && s.embedding.length > 0 && s.status !== 'LULUS');
   const optimalStudents = enrolledStudents.filter((s) => (s.embedding_quality_score || 0) >= targetScore);

@@ -13,18 +13,17 @@ use crate::{
     },
     config::{now_epoch_ms, APP_VERSION},
     db::{
-        decode_embedding_blob, encode_embedding_blob, read_kelas_conn, read_student_by_id_tx,
-        DbOpError, DbPool, StudentRecord,
+        decode_embedding_blob, encode_embedding_blob, read_student_by_id_tx, DbOpError, DbPool,
+        StudentRecord,
     },
     db_attendance::{
         load_settings_tx, read_kelas_overrides_tx, read_schedule_exceptions_tx, read_schedules_tx,
     },
     face_ai::{
-        compute_drop_ratio, compute_storage_files_breakdown, find_best_face_match,
-        is_camera_drop_alert, normalize_capture_jpeg_quality, normalize_capture_max_width,
-        normalize_max_face_size, normalize_min_face_size, remove_snapshot_if_local,
-        round_embedding_for_json, FaceRuntimeInner, StorageBreakdown, StorageRowCounts,
-        WorkerCameraStat, CLUSTER_MAX_HITS,
+        compute_drop_ratio, compute_storage_files_breakdown, is_camera_drop_alert,
+        normalize_capture_jpeg_quality, normalize_capture_max_width, normalize_max_face_size,
+        normalize_min_face_size, round_embedding_for_json, trash_snapshot_if_local,
+        FaceRuntimeInner, StorageBreakdown, StorageRowCounts, WorkerCameraStat, CLUSTER_MAX_HITS,
     },
 };
 
@@ -485,6 +484,7 @@ impl DbPool {
         now_str: &str,
         push_history: bool,
     ) -> Result<StudentRecord, DbOpError> {
+        let mut old_foto_to_trash: Option<String> = None;
         let updated = {
             let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             let tx = conn.transaction()?;
@@ -495,7 +495,7 @@ impl DbPool {
             let final_foto = match new_foto_ref {
                 Some(new_p) if !new_p.is_empty() => {
                     if existing.foto_ref.as_deref() != Some(new_p) {
-                        remove_snapshot_if_local(data_dir, existing.foto_ref.as_deref());
+                        old_foto_to_trash = existing.foto_ref.clone();
                     }
                     Some(new_p.to_string())
                 }
@@ -547,6 +547,9 @@ impl DbPool {
             tx.commit()?;
             refreshed
         };
+        if let Some(old_path) = old_foto_to_trash {
+            trash_snapshot_if_local(data_dir, Some(&old_path));
+        }
         self.bump_version();
         Ok(updated)
     }
@@ -699,6 +702,42 @@ pub struct FaceEventOutcome {
 }
 
 impl DbPool {
+    fn ensure_cluster_index_loaded_tx(&self, tx: &Connection) -> anyhow::Result<()> {
+        if self
+            .cluster_index
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_initialized()
+        {
+            return Ok(());
+        }
+        let mut stmt = tx.prepare(
+            "SELECT id, centroid FROM anonymous_clusters WHERE centroid IS NOT NULL ORDER BY id ASC",
+        )?;
+        let raw_entries: Vec<(i64, Vec<f32>)> = stmt
+            .query_map([], |r| {
+                let cid: i64 = r.get(0)?;
+                let blob: Vec<u8> = r.get(1)?;
+                Ok(decode_embedding_blob(&blob).map(|emb| (cid, emb)))
+            })?
+            .filter_map(|res| match res {
+                Ok(Some(pair)) => Some(Ok(pair)),
+                Ok(None) => None,
+                Err(e) => Some(Err(e)),
+            })
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+
+        let mut idx = self
+            .cluster_index
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if !idx.is_initialized() {
+            idx.rebuild_from_raw(raw_entries);
+        }
+        Ok(())
+    }
+
     // =========================================================================
     // INTERNAL FACE EVENT (/api/internal/face-event)
     // =========================================================================
@@ -720,21 +759,24 @@ impl DbPool {
         now: &JakartaNowParts,
     ) -> Result<FaceEventOutcome, DbOpError> {
         let mut mutated = false;
+        let mut pending_cache_upsert: Option<(i64, Vec<f32>)> = None;
+        let mut trash_after_commit: Vec<String> = Vec::new();
         let out = {
             let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             let tx = conn.transaction()?;
 
             let cam = read_camera_by_id_conn(&tx, input.camera_id)?;
             let Some(cam) = cam else {
-                remove_snapshot_if_local(data_dir, input.snapshot_rel_path.as_deref());
+                trash_snapshot_if_local(data_dir, input.snapshot_rel_path.as_deref());
                 return Err(DbOpError::NotFound("Kamera tidak ditemukan.".to_string()));
             };
 
             let settings = load_settings_tx(&tx)?;
-            let min_q = settings["min_snapshot_quality"].as_f64().unwrap_or(0.50);
-            let (passed, threshold_q) = passes_snapshot_quality_threshold(input.quality_score, min_q);
-            if !passed {
-                remove_snapshot_if_local(data_dir, input.snapshot_rel_path.as_deref());
+            let min_q = settings["min_snapshot_quality"].as_f64().unwrap_or(0.75);
+            let (passed_snapshot_gate, threshold_q) =
+                passes_snapshot_quality_threshold(input.quality_score, min_q);
+            if input.student_id.is_none() && !passed_snapshot_gate {
+                trash_snapshot_if_local(data_dir, input.snapshot_rel_path.as_deref());
                 return Ok(FaceEventOutcome {
                     http_body: json!({
                         "ok": true,
@@ -751,6 +793,14 @@ impl DbPool {
                     panggil_meta: None,
                 });
             }
+            let effective_snapshot_rel = if passed_snapshot_gate {
+                input.snapshot_rel_path.clone()
+            } else {
+                if let Some(sp) = input.snapshot_rel_path.as_deref() {
+                    trash_after_commit.push(sp.to_string());
+                }
+                None
+            };
 
             let gate_tipe: String = tx
                 .query_row(
@@ -781,43 +831,52 @@ impl DbPool {
                         last_hit_at: Option<i64>,
                         last_hit_camera_id: Option<i64>,
                     }
-                    let clusters: Vec<ClusterRow> = {
-                        let mut stmt = tx.prepare(
-                            "SELECT id, centroid, hit_count, distinct_days, last_seen,
-                                    best_snapshot_path, best_quality_score, hit_snapshots_json, status,
-                                    last_hit_at, last_hit_camera_id
-                             FROM anonymous_clusters ORDER BY id ASC",
-                        )?;
-                        let collected = stmt
-                            .query_map([], |r| {
-                                let blob: Option<Vec<u8>> = r.get(1)?;
-                                Ok(ClusterRow {
-                                    id: r.get(0)?,
-                                    centroid: blob.and_then(|b| decode_embedding_blob(&b)),
-                                    hit_count: r.get(2)?,
-                                    distinct_days: r.get(3)?,
-                                    last_seen: r.get(4)?,
-                                    best_snapshot_path: r.get(5)?,
-                                    best_quality_score: r.get(6)?,
-                                    hit_snapshots_json: r.get(7)?,
-                                    status: r.get(8)?,
-                                    last_hit_at: r.get(9)?,
-                                    last_hit_camera_id: r.get(10)?,
-                                })
-                            })?
-                            .collect::<rusqlite::Result<Vec<_>>>()?;
-                        collected
+                    self.ensure_cluster_index_loaded_tx(&tx)?;
+                    let thresh_cluster = settings["threshold_clustering"].as_f64().unwrap_or(0.60);
+                    let margin_min = settings["match_margin_min"].as_f64().unwrap_or(0.09);
+                    let match_res = {
+                        let idx = self
+                            .cluster_index
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner());
+                        idx.find_best_match(emb, thresh_cluster, margin_min)
                     };
 
-                    let entries: Vec<(i64, Vec<f32>)> = clusters
-                        .iter()
-                        .filter_map(|c| c.centroid.as_ref().map(|v| (c.id, v.clone())))
-                        .collect();
-                    let thresh_cluster = settings["threshold_clustering"].as_f64().unwrap_or(0.70);
-                    let match_res = find_best_face_match(&entries, emb, thresh_cluster, 0.08);
+                    let matched_row = if let Some(matched_id) = match_res.best_id {
+                        let row_opt = tx
+                            .query_row(
+                                "SELECT id, centroid, hit_count, distinct_days, last_seen,
+                                        best_snapshot_path, best_quality_score, hit_snapshots_json, status,
+                                        last_hit_at, last_hit_camera_id
+                                 FROM anonymous_clusters WHERE id = ?1",
+                                params![matched_id],
+                                |r| {
+                                    let blob: Option<Vec<u8>> = r.get(1)?;
+                                    Ok(ClusterRow {
+                                        id: r.get(0)?,
+                                        centroid: blob.and_then(|b| decode_embedding_blob(&b)),
+                                        hit_count: r.get(2)?,
+                                        distinct_days: r.get(3)?,
+                                        last_seen: r.get(4)?,
+                                        best_snapshot_path: r.get(5)?,
+                                        best_quality_score: r.get(6)?,
+                                        hit_snapshots_json: r.get(7)?,
+                                        status: r.get(8)?,
+                                        last_hit_at: r.get(9)?,
+                                        last_hit_camera_id: r.get(10)?,
+                                    })
+                                },
+                            )
+                            .optional()?;
+                        if row_opt.is_none() {
+                            self.remove_cluster_from_index(matched_id);
+                        }
+                        row_opt
+                    } else {
+                        None
+                    };
 
-                    if let Some(matched_id) = match_res.best_id {
-                        let cl = clusters.iter().find(|c| c.id == matched_id).unwrap();
+                    if let Some(cl) = matched_row {
                         let dedup_window_sec: i64 = 5;
                         let last_at = cl.last_hit_at.unwrap_or(0);
                         let last_cam = cl.last_hit_camera_id.unwrap_or(-1);
@@ -825,7 +884,9 @@ impl DbPool {
                         let skip_hit = last_cam == cam.id && (now_ts - last_at) < dedup_window_sec;
 
                         if skip_hit {
-                            remove_snapshot_if_local(data_dir, input.snapshot_rel_path.as_deref());
+                            if let Some(sp) = effective_snapshot_rel.as_deref() {
+                                trash_after_commit.push(sp.to_string());
+                            }
                             tx.execute(
                                 "UPDATE anonymous_clusters SET last_seen = ?1 WHERE id = ?2",
                                 params![now.date_time_str, cl.id],
@@ -858,8 +919,7 @@ impl DbPool {
                                 if input.quality_score > cl.best_quality_score {
                                     (
                                         input.quality_score,
-                                        input
-                                            .snapshot_rel_path
+                                        effective_snapshot_rel
                                             .clone()
                                             .filter(|s| !s.is_empty())
                                             .unwrap_or_else(|| cl.best_snapshot_path.clone()),
@@ -872,7 +932,7 @@ impl DbPool {
                             let mut hits = serde_json::from_str::<Vec<Value>>(&cl.hit_snapshots_json)
                                 .unwrap_or_default();
                             if let Some(snap_path) =
-                                input.snapshot_rel_path.as_deref().filter(|s| !s.is_empty())
+                                effective_snapshot_rel.as_deref().filter(|s| !s.is_empty())
                             {
                                 hits.retain(|item| {
                                     item.get("snapshot_path").and_then(Value::as_str) != Some(snap_path)
@@ -909,7 +969,7 @@ impl DbPool {
                                             dropped.get("snapshot_path").and_then(Value::as_str)
                                         {
                                             if dp != new_best_snap {
-                                                remove_snapshot_if_local(data_dir, Some(dp));
+                                                trash_after_commit.push(dp.to_string());
                                             }
                                         }
                                     }
@@ -917,7 +977,7 @@ impl DbPool {
                             }
 
                             let ready_hits = settings["cluster_ready_hits"].as_i64().unwrap_or(5);
-                            let ready_days = settings["cluster_ready_days"].as_i64().unwrap_or(1);
+                            let ready_days = settings["cluster_ready_days"].as_i64().unwrap_or(2);
                             let promoted = cl.status == "PENDING"
                                 && !new_best_snap.is_empty()
                                 && new_hits >= ready_hits
@@ -1003,6 +1063,7 @@ impl DbPool {
                             cluster_id = Some(cl.id);
                             hit_count_for_ws = new_hits;
                             promoted_ready_for_ws = promoted;
+                            pending_cache_upsert = Some((cl.id, new_centroid));
                             mutated = true;
                         }
                     } else {
@@ -1012,8 +1073,7 @@ impl DbPool {
                             |r| r.get(0),
                         )?;
                         let now_ts = Utc::now().timestamp();
-                        let init_snap = input
-                            .snapshot_rel_path
+                        let init_snap = effective_snapshot_rel
                             .clone()
                             .filter(|s| !s.is_empty())
                             .unwrap_or_else(|| {
@@ -1051,6 +1111,7 @@ impl DbPool {
                         )?;
                         cluster_id = Some(new_cid);
                         hit_count_for_ws = 1;
+                        pending_cache_upsert = Some((new_cid, emb.to_vec()));
                         mutated = true;
                     }
                 } else {
@@ -1095,7 +1156,7 @@ impl DbPool {
                 // 2. Recognized Student Event
                 let sid = input.student_id.unwrap();
                 let Some(student) = read_student_by_id_tx(&tx, sid)? else {
-                    remove_snapshot_if_local(data_dir, input.snapshot_rel_path.as_deref());
+                    trash_snapshot_if_local(data_dir, input.snapshot_rel_path.as_deref());
                     return Err(DbOpError::NotFound("Siswa tidak ditemukan.".to_string()));
                 };
 
@@ -1180,7 +1241,7 @@ impl DbPool {
                     |r| r.get(0),
                 )?;
                 let saved_snap = if eval.log_type != "OBSERVASI" {
-                    input.snapshot_rel_path.as_deref()
+                    effective_snapshot_rel.as_deref()
                 } else {
                     None
                 };
@@ -1240,77 +1301,78 @@ impl DbPool {
                 mutated = true;
             }
 
-            // Continuous face maintenance
+            // Continuous face maintenance (only when snapshot gate passed!)
             let mut embedding_updated = false;
             let mut kept_for_maintenance = false;
-            if let Some(emb) = input.embedding.as_ref().filter(|v| !v.is_empty()) {
-                let target = settings["face_maintenance_target"].as_f64().unwrap_or(0.80);
-                let prev_q = student.embedding_quality_score;
-                let quality_improved = input.quality_score > prev_q;
-                let still_training = prev_q < target && input.quality_score >= 0.65;
-                if quality_improved || still_training {
-                    let blended = blend_face_embeddings(
-                        student.embedding.as_deref(),
-                        emb,
-                        prev_q,
-                        input.quality_score,
-                    );
-                    let emb_blob = encode_embedding_blob(&blended);
-                    let final_q = if quality_improved {
-                        input.quality_score
-                    } else {
-                        prev_q
-                    };
-                    tx.execute(
-                        "UPDATE students SET embedding = ?1, embedding_quality_score = ?2, embedding_updated_at = ?3 WHERE id = ?4",
-                        params![emb_blob, final_q, now.date_time_str, student.id],
-                    )?;
-                    embedding_updated = true;
-                    mutated = true;
-
-                    if quality_improved {
-                        let snap = input
-                            .snapshot_rel_path
-                            .clone()
-                            .or_else(|| student.foto_ref.clone())
-                            .unwrap_or_else(|| {
-                                "/src/assets/images/student_portrait_one_1794810213963.jpg"
-                                    .to_string()
-                            });
-                        let ver: i64 = tx.query_row(
-                            "SELECT COUNT(*) + 1 FROM face_update_history WHERE student_id = ?1",
-                            params![student.id],
-                            |r| r.get(0),
-                        )?;
-                        let hid: i64 = tx.query_row(
-                            "SELECT COALESCE(MAX(id), 0) + 1 FROM face_update_history",
-                            [],
-                            |r| r.get(0),
-                        )?;
+            if passed_snapshot_gate {
+                if let Some(emb) = input.embedding.as_ref().filter(|v| !v.is_empty()) {
+                    let target = settings["face_maintenance_target"].as_f64().unwrap_or(0.70);
+                    let prev_q = student.embedding_quality_score;
+                    let quality_improved = input.quality_score > prev_q;
+                    let still_training = prev_q < target && input.quality_score >= 0.65;
+                    if quality_improved || still_training {
+                        let blended = blend_face_embeddings(
+                            student.embedding.as_deref(),
+                            emb,
+                            prev_q,
+                            input.quality_score,
+                        );
+                        let emb_blob = encode_embedding_blob(&blended);
+                        let final_q = if quality_improved {
+                            input.quality_score
+                        } else {
+                            prev_q
+                        };
                         tx.execute(
-                            "INSERT INTO face_update_history (
-                                id, student_id, version, embedding, quality_score, snapshot_path,
-                                created_at, approved_by, approved_at, is_canonical
-                             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, 0)",
-                            params![
-                                hid,
-                                student.id,
-                                ver,
-                                emb_blob,
-                                input.quality_score,
-                                snap,
-                                now.date_time_str
-                            ],
+                            "UPDATE students SET embedding = ?1, embedding_quality_score = ?2, embedding_updated_at = ?3 WHERE id = ?4",
+                            params![emb_blob, final_q, now.date_time_str, student.id],
                         )?;
-                        kept_for_maintenance = true;
+                        embedding_updated = true;
+                        mutated = true;
+
+                        if quality_improved {
+                            let snap = effective_snapshot_rel
+                                .clone()
+                                .or_else(|| student.foto_ref.clone())
+                                .unwrap_or_else(|| {
+                                    "/src/assets/images/student_portrait_one_1794810213963.jpg"
+                                        .to_string()
+                                });
+                            let ver: i64 = tx.query_row(
+                                "SELECT COUNT(*) + 1 FROM face_update_history WHERE student_id = ?1",
+                                params![student.id],
+                                |r| r.get(0),
+                            )?;
+                            let hid: i64 = tx.query_row(
+                                "SELECT COALESCE(MAX(id), 0) + 1 FROM face_update_history",
+                                [],
+                                |r| r.get(0),
+                            )?;
+                            tx.execute(
+                                "INSERT INTO face_update_history (
+                                    id, student_id, version, embedding, quality_score, snapshot_path,
+                                    created_at, approved_by, approved_at, is_canonical
+                                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, 0)",
+                                params![
+                                    hid,
+                                    student.id,
+                                    ver,
+                                    emb_blob,
+                                    input.quality_score,
+                                    snap,
+                                    now.date_time_str
+                                ],
+                            )?;
+                            kept_for_maintenance = true;
+                        }
                     }
                 }
             }
 
             if (eval.deduplicated || eval.log_type == "OBSERVASI") && !kept_for_maintenance {
-                if let Some(sp) = input.snapshot_rel_path.as_deref() {
+                if let Some(sp) = effective_snapshot_rel.as_deref() {
                     if student.foto_ref.as_deref() != Some(sp) {
-                        remove_snapshot_if_local(data_dir, Some(sp));
+                        trash_after_commit.push(sp.to_string());
                     }
                 }
             }
@@ -1357,6 +1419,12 @@ impl DbPool {
             }
         };
 
+        for stale in trash_after_commit {
+            trash_snapshot_if_local(data_dir, Some(&stale));
+        }
+        if let Some((cid, centroid)) = pending_cache_upsert {
+            self.upsert_cluster_in_index(cid, &centroid);
+        }
         if mutated {
             self.bump_version();
         }
@@ -1552,11 +1620,6 @@ impl DbPool {
         }
         Ok(Value::Object(map))
     }
-
-    #[allow(dead_code)]
-    fn _unused_kelas_ref(&self) {
-        let _ = read_kelas_conn;
-    }
 }
 
 pub(crate) fn read_cameras_conn(conn: &Connection) -> anyhow::Result<Vec<CameraRecord>> {
@@ -1692,5 +1755,116 @@ mod tests {
         assert_eq!(hit_count, 1);
         assert!(last_hit_at.is_some());
         assert_eq!(last_hit_cam, Some(cam.id));
+    }
+
+    #[test]
+    fn test_anonymous_cluster_cache_index_lifecycle() {
+        let tmp = TempDir::new().unwrap();
+        let db = DbPool::open(&tmp.path().join("absensi.sqlite")).unwrap();
+        let now = JakartaNowParts::now();
+        let cam = db
+            .create_camera(
+                "Cam Cache",
+                1,
+                "rtsp://127.0.0.1/stream1",
+                "1920x1080",
+                5,
+                true,
+                None,
+                None,
+                None,
+                &now.date_time_str,
+            )
+            .unwrap();
+
+        assert_eq!(db.cluster_index_stats(), (false, 0));
+
+        let mut emb1 = vec![0.0_f32; 512];
+        emb1[0] = 1.0;
+        let mut emb2 = vec![0.0_f32; 512];
+        emb2[1] = 1.0;
+
+        let r1 = db
+            .process_internal_face_event_with_ws(
+                tmp.path(),
+                FaceEventInput {
+                    camera_id: cam.id,
+                    student_id: None,
+                    similarity: 0.0,
+                    confidence: 0.90,
+                    quality_score: 0.85,
+                    embedding: Some(emb1.clone()),
+                    snapshot_rel_path: None,
+                },
+                &now,
+            )
+            .unwrap();
+        let cid1 = r1.http_body["cluster_id"].as_i64().unwrap();
+        assert_eq!(db.cluster_index_stats(), (true, 1));
+
+        let r2 = db
+            .process_internal_face_event_with_ws(
+                tmp.path(),
+                FaceEventInput {
+                    camera_id: cam.id,
+                    student_id: None,
+                    similarity: 0.0,
+                    confidence: 0.90,
+                    quality_score: 0.85,
+                    embedding: Some(emb2.clone()),
+                    snapshot_rel_path: None,
+                },
+                &now,
+            )
+            .unwrap();
+        let cid2 = r2.http_body["cluster_id"].as_i64().unwrap();
+        assert_ne!(cid1, cid2);
+        assert_eq!(db.cluster_index_stats(), (true, 2));
+
+        // Deleting cluster #1 removes it cleanly from the cached index
+        db.delete_cluster_and_snapshots(tmp.path(), cid1).unwrap();
+        assert_eq!(db.cluster_index_stats(), (true, 1));
+
+        // Re-sending emb1 must NOT match deleted cid1; creates fresh cid3
+        let r3 = db
+            .process_internal_face_event_with_ws(
+                tmp.path(),
+                FaceEventInput {
+                    camera_id: cam.id,
+                    student_id: None,
+                    similarity: 0.0,
+                    confidence: 0.90,
+                    quality_score: 0.85,
+                    embedding: Some(emb1.clone()),
+                    snapshot_rel_path: None,
+                },
+                &now,
+            )
+            .unwrap();
+        let cid3 = r3.http_body["cluster_id"].as_i64().unwrap();
+        assert_ne!(cid3, cid1);
+        assert_eq!(db.cluster_index_stats(), (true, 2));
+
+        // Invalidating resets cache cleanly and rebuilds lazily on next event
+        db.invalidate_cluster_index();
+        assert_eq!(db.cluster_index_stats(), (false, 0));
+
+        let r4 = db
+            .process_internal_face_event_with_ws(
+                tmp.path(),
+                FaceEventInput {
+                    camera_id: cam.id,
+                    student_id: None,
+                    similarity: 0.0,
+                    confidence: 0.90,
+                    quality_score: 0.85,
+                    embedding: Some(emb2),
+                    snapshot_rel_path: None,
+                },
+                &now,
+            )
+            .unwrap();
+        assert_eq!(r4.http_body["cluster_id"].as_i64(), Some(cid2));
+        assert_eq!(db.cluster_index_stats(), (true, 2));
     }
 }

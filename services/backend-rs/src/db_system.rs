@@ -19,13 +19,15 @@ use crate::{
     face_ai::{persist_compact_photo_data_url, StorageBreakdown, STORED_SNAPSHOT_MAX_SIDE_PX},
     portal::{enforce_dir_quota, TTS_CACHE_MAX_BYTES},
     system::{
-        cap_log_file_size, compute_dir_size_bytes, decode_backup_payload, gzip_compress_bytes,
-        is_demo_nisn, is_demo_placeholder_camera_url, is_demo_wa_phone, is_valid_backup_filename,
-        parse_ts_ms_loose, select_snapshots_to_prune_by_quota, SnapshotDiskEntry,
+        cap_log_file_size, cleanup_stale_tmp_files, compute_dir_size_bytes, data_max_bytes,
+        decode_backup_payload, disk_stop_snapshots_90_bytes, gzip_compress_bytes, is_demo_nisn,
+        is_demo_placeholder_camera_url, is_demo_wa_phone, is_valid_backup_filename,
+        move_snapshot_to_trash, parse_ts_ms_loose, purge_expired_trash,
+        select_snapshots_to_prune_by_quota, write_bytes_atomic, SnapshotDiskEntry,
         ATTENDANCE_SNAPSHOT_MAX_KEEP, BACKUPS_MAX_BYTES, CLUSTER_ACTIVE_MAX_COUNT,
         CLUSTER_NOISE_MAX_AGE_DAYS, LOG_FILE_MAX_BYTES, REVIEW_DONE_RETENTION_DAYS,
-        REVIEW_MAX_COUNT, SNAPSHOTS_MAX_BYTES, STORAGE_EMERGENCY_TRIM_BYTES,
-        STORAGE_SOFT_TARGET_BYTES, VISITOR_MAX_COUNT, VISITOR_RETENTION_DAYS,
+        REVIEW_MAX_COUNT, SNAPSHOTS_MAX_BYTES, TRASH_RETENTION_DAYS, VISITOR_MAX_COUNT,
+        VISITOR_RETENTION_DAYS,
     },
 };
 
@@ -63,6 +65,19 @@ impl DbPool {
             if let (Some(base_map), Some(patch_map)) = (merged.as_object_mut(), patch.as_object()) {
                 for (k, v) in patch_map {
                     base_map.insert(k.clone(), v.clone());
+                }
+                if patch_map.contains_key("min_face_size")
+                    && !patch_map.contains_key("min_face_size_tracking_px")
+                {
+                    if let Some(v) = patch_map.get("min_face_size") {
+                        base_map.insert("min_face_size_tracking_px".to_string(), v.clone());
+                    }
+                } else if patch_map.contains_key("min_face_size_tracking_px")
+                    && !patch_map.contains_key("min_face_size")
+                {
+                    if let Some(v) = patch_map.get("min_face_size_tracking_px") {
+                        base_map.insert("min_face_size".to_string(), v.clone());
+                    }
                 }
             }
             let normalized = merge_and_normalize_settings(Some(&serde_json::to_string(&merged)?));
@@ -180,6 +195,9 @@ impl DbPool {
             (rem_students.max(0) as usize, rem_cameras.max(0) as usize)
         };
 
+        if production_mode && clean_demo_data {
+            self.invalidate_cluster_index();
+        }
         self.bump_version();
         Ok((production_mode, remaining_students, remaining_cameras))
     }
@@ -294,7 +312,7 @@ impl DbPool {
             vacuum_res?;
             let raw_bytes = fs::read(&tmp_sqlite)?;
             let gz_bytes = gzip_compress_bytes(&raw_bytes)?;
-            fs::write(&gz_path, &gz_bytes)?;
+            write_bytes_atomic(&gz_path, &gz_bytes)?;
             Ok(())
         })();
 
@@ -385,6 +403,7 @@ impl DbPool {
 
         let _ = fs::remove_file(&test_tmp);
         let counts = swap_res?;
+        self.invalidate_cluster_index();
         self.bump_version();
         Ok(counts)
     }
@@ -429,8 +448,8 @@ impl DbPool {
         let (retention_count, canonical_protected, secondary_protected) = {
             let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             let settings = load_settings_tx(&conn)?;
-            let archive_days = settings["cluster_archive_days"].as_i64().unwrap_or(90).max(1);
-            let delete_days = settings["cluster_delete_days"].as_i64().unwrap_or(180).max(1);
+            let archive_days = settings["cluster_archive_days"].as_i64().unwrap_or(14).max(1);
+            let delete_days = settings["cluster_delete_days"].as_i64().unwrap_or(90).max(1);
             let archive_ms = archive_days * 86_400_000;
             let delete_ms = delete_days * 86_400_000;
             let retention_count = settings["backup_retention_count"]
@@ -929,27 +948,26 @@ impl DbPool {
             (retention_count, canonical, secondary)
         };
 
-        // 7. Unlink unreferenced stripped snapshot files immediately
+        // 7. Soft-delete stripped DB-unreferenced snapshot files into .trash (7-day retention)
         for rel in &stripped_paths {
             if canonical_protected.contains(rel) || secondary_protected.contains(rel) {
                 continue;
             }
-            if let Some(sub) = rel.strip_prefix("/data/snapshots/") {
-                if sub.contains("..") || sub.contains('/') || sub.contains('\\') {
-                    continue;
-                }
-                let full = data_dir.join("snapshots").join(sub);
-                if full.is_file() && fs::remove_file(&full).is_ok() {
-                    removed_logs.snapshots += 1;
-                }
+            if move_snapshot_to_trash(data_dir, Some(rel)) {
+                removed_logs.snapshots += 1;
             }
         }
 
-        // 8. Cap TTS cache & backups & snapshots quota
+        // Clean stale .tmp-* files (> 1h) left by interrupted writes & purge .trash (> 7 days)
+        let _ = cleanup_stale_tmp_files(&data_dir.join("snapshots"), now_ms, 3_600_000);
+        let _ = cleanup_stale_tmp_files(&data_dir.join("backups"), now_ms, 3_600_000);
+        let _ = purge_expired_trash(data_dir, now_ms, TRASH_RETENTION_DAYS);
+
+        // 8. Cap TTS cache & backups & snapshots quota (moves old orphans/excess to .trash)
         enforce_dir_quota(&data_dir.join("tts_cache"), TTS_CACHE_MAX_BYTES);
         self.rotate_backups_dir(data_dir, retention_count);
 
-        let prune_snapshots_to_budget = |max_bytes: u64, deleted_acc: &mut usize| {
+        let prune_snapshots_to_budget = |max_bytes: u64, hard_delete: bool, deleted_acc: &mut usize| {
             let snaps_dir = data_dir.join("snapshots");
             let Ok(rd) = fs::read_dir(&snaps_dir) else {
                 return;
@@ -957,6 +975,9 @@ impl DbPool {
             let mut entries = Vec::new();
             for item in rd.flatten() {
                 let name = item.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') {
+                    continue;
+                }
                 let Ok(meta) = item.metadata() else {
                     continue;
                 };
@@ -976,21 +997,33 @@ impl DbPool {
                     mtime_ms,
                 });
             }
+            // Orphan files older than 1 hour are moved to .trash cleanly even under quota
             for del_path in select_snapshots_to_prune_by_quota(
                 &entries,
                 &canonical_protected,
                 &secondary_protected,
                 max_bytes,
-                86_400_000,
+                3_600_000,
                 now_ms,
             ) {
-                if fs::remove_file(&del_path).is_ok() {
+                let rel_opt = del_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(|fname| format!("/data/snapshots/{fname}"));
+                let ok = if hard_delete {
+                    fs::remove_file(&del_path).is_ok()
+                } else {
+                    rel_opt
+                        .as_deref()
+                        .is_some_and(|r| move_snapshot_to_trash(data_dir, Some(r)))
+                };
+                if ok {
                     *deleted_acc += 1;
                 }
             }
         };
 
-        prune_snapshots_to_budget(SNAPSHOTS_MAX_BYTES, &mut removed_logs.snapshots);
+        prune_snapshots_to_budget(SNAPSHOTS_MAX_BYTES, false, &mut removed_logs.snapshots);
 
         // 9. Cap any *.log files under DATA_DIR to 1 MB each
         if let Ok(rd) = fs::read_dir(data_dir) {
@@ -1027,16 +1060,22 @@ impl DbPool {
             }
         }
 
-        // 11. Emergency hard-ceiling protection (> 9.0 GB)
+        // 11. Emergency hard-ceiling protection (>= 90% of DATA_MAX_BYTES_GB -> trim toward 80%)
         let mut total_now = compute_dir_size_bytes(data_dir);
-        if total_now >= STORAGE_EMERGENCY_TRIM_BYTES {
+        let emergency_90 = disk_stop_snapshots_90_bytes();
+        let soft_target_80 = (data_max_bytes().saturating_mul(80)) / 100;
+        if total_now >= emergency_90 {
+            let _ = purge_expired_trash(data_dir, now_ms, 1);
             self.rotate_backups_dir(data_dir, 1);
             enforce_dir_quota(&data_dir.join("tts_cache"), 32 * 1024 * 1024);
-            let snap_size_now = compute_dir_size_bytes(&data_dir.join("snapshots"));
-            let overage = total_now.saturating_sub(STORAGE_SOFT_TARGET_BYTES);
-            let emergency_snap_budget =
-                (256 * 1024 * 1024_u64).max(snap_size_now.saturating_sub(overage));
-            prune_snapshots_to_budget(emergency_snap_budget, &mut removed_logs.snapshots);
+            total_now = compute_dir_size_bytes(data_dir);
+            if total_now >= emergency_90 {
+                let snap_size_now = compute_dir_size_bytes(&data_dir.join("snapshots"));
+                let overage = total_now.saturating_sub(soft_target_80);
+                let emergency_snap_budget =
+                    (256 * 1024 * 1024_u64).max(snap_size_now.saturating_sub(overage));
+                prune_snapshots_to_budget(emergency_snap_budget, true, &mut removed_logs.snapshots);
+            }
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             let _ = conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
             total_now = compute_dir_size_bytes(data_dir);
@@ -1053,6 +1092,7 @@ impl DbPool {
             let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         }
 
+        self.invalidate_cluster_index();
         self.bump_version();
         let after_bytes = compute_dir_size_bytes(data_dir);
         let freed_bytes = before_bytes.saturating_sub(after_bytes);

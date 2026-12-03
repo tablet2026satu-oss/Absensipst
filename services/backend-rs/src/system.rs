@@ -10,10 +10,13 @@ use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use chrono_tz::Asia::Jakarta;
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
 
-pub const SNAPSHOTS_MAX_BYTES: u64 = 4_831_838_208; // ~4.5 GB max snapshots
-pub const BACKUPS_MAX_BYTES: u64 = 200 * 1024 * 1024; // 200 MB max backups
-pub const STORAGE_SOFT_TARGET_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8.0 GB target
-pub const STORAGE_EMERGENCY_TRIM_BYTES: u64 = 9 * 1024 * 1024 * 1024; // 9.0 GB emergency threshold
+pub const DEFAULT_DATA_MAX_BYTES_GB: u64 = 20;
+pub const TRASH_RETENTION_DAYS: i64 = 7;
+
+pub const SNAPSHOTS_MAX_BYTES: u64 = 12 * 1024 * 1024 * 1024; // 12 GiB snapshots quota
+pub const BACKUPS_MAX_BYTES: u64 = 400 * 1024 * 1024; // 400 MB max backups
+pub const STORAGE_SOFT_TARGET_BYTES: u64 = 16 * 1024 * 1024 * 1024; // 16.0 GiB (80% of 20 GB)
+pub const STORAGE_EMERGENCY_TRIM_BYTES: u64 = 18 * 1024 * 1024 * 1024; // 18.0 GiB (90% of 20 GB)
 
 pub const ATTENDANCE_SNAPSHOT_RETENTION_DAYS: i64 = 3;
 pub const ATTENDANCE_SNAPSHOT_MAX_KEEP: usize = 1500;
@@ -25,6 +28,160 @@ pub const VISITOR_RETENTION_DAYS: i64 = 365;
 pub const VISITOR_MAX_COUNT: usize = 2000;
 pub const LOG_FILE_MAX_BYTES: usize = 1024 * 1024;
 pub const MAX_DECOMPRESSED_BACKUP_BYTES: usize = 256 * 1024 * 1024;
+
+pub fn data_max_bytes() -> u64 {
+    let gb = std::env::var("DATA_MAX_BYTES_GB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(1, 1000))
+        .unwrap_or(DEFAULT_DATA_MAX_BYTES_GB);
+    gb * 1024 * 1024 * 1024
+}
+
+pub fn disk_alert_80_bytes() -> u64 {
+    (data_max_bytes().saturating_mul(80)) / 100
+}
+
+pub fn disk_stop_snapshots_90_bytes() -> u64 {
+    (data_max_bytes().saturating_mul(90)) / 100
+}
+
+pub fn is_snapshot_storage_paused(data_dir: &Path) -> bool {
+    compute_dir_size_bytes(data_dir) >= disk_stop_snapshots_90_bytes()
+}
+
+pub fn write_bytes_atomic(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let fname = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file.bin");
+    let ts_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_name = format!(".tmp-{}-{ts_ns}-{fname}", std::process::id());
+    let tmp_path = dest
+        .parent()
+        .map(|p| p.join(&tmp_name))
+        .unwrap_or_else(|| PathBuf::from(&tmp_name));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, dest) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+pub fn move_snapshot_to_trash(data_dir: &Path, rel_path: Option<&str>) -> bool {
+    let Some(rel) = rel_path else {
+        return false;
+    };
+    let Some(sub) = rel.strip_prefix("/data/snapshots/") else {
+        return false;
+    };
+    if !is_valid_snapshot_filename(sub) {
+        return false;
+    }
+    let src = data_dir.join("snapshots").join(sub);
+    if !src.is_file() {
+        return false;
+    }
+    let trash_dir = data_dir.join(".trash");
+    if fs::create_dir_all(&trash_dir).is_err() {
+        return false;
+    }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let dest = trash_dir.join(format!("{now_ms}__{sub}"));
+    if fs::rename(&src, &dest).is_ok() {
+        return true;
+    }
+    if fs::copy(&src, &dest).is_ok() {
+        let _ = fs::remove_file(&src);
+        return true;
+    }
+    false
+}
+
+pub fn purge_expired_trash(data_dir: &Path, now_ms: i64, retention_days: i64) -> usize {
+    let trash_dir = data_dir.join(".trash");
+    let Ok(rd) = fs::read_dir(&trash_dir) else {
+        return 0;
+    };
+    let max_age_ms = retention_days.max(1) * 86_400_000;
+    let mut deleted = 0usize;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let fname = entry.file_name().to_string_lossy().to_string();
+        let trashed_at_ms = fname
+            .split_once("__")
+            .and_then(|(ts_str, _)| ts_str.parse::<i64>().ok())
+            .unwrap_or_else(|| {
+                meta.modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(now_ms)
+            });
+        if now_ms.saturating_sub(trashed_at_ms) >= max_age_ms && fs::remove_file(&path).is_ok() {
+            deleted += 1;
+        }
+    }
+    deleted
+}
+
+pub fn cleanup_stale_tmp_files(dir: &Path, now_ms: i64, max_age_ms: i64) -> usize {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in rd.flatten() {
+        let fname = entry.file_name().to_string_lossy().to_string();
+        if !(fname.starts_with(".tmp-") || fname.ends_with(".tmp")) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let mtime_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(now_ms);
+        if now_ms.saturating_sub(mtime_ms) >= max_age_ms && fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
 
 const DEMO_NISNS: &[&str] = &[
     "0081122001",
@@ -398,5 +555,37 @@ mod tests {
         let after = fs::read_to_string(&log_path).unwrap();
         assert!(after.len() <= 2048);
         assert!(after.starts_with("2026-11-29"));
+    }
+
+    #[test]
+    fn test_atomic_write_trash_retention_and_watermarks() {
+        let tmp = TempDir::new().unwrap();
+        let snap = tmp.path().join("snapshots/stu_1.jpg");
+        write_bytes_atomic(&snap, b"JPEGDATA").unwrap();
+        assert_eq!(fs::read(&snap).unwrap(), b"JPEGDATA");
+
+        // Moving to trash removes snapshot and places file inside .trash
+        assert!(move_snapshot_to_trash(tmp.path(), Some("/data/snapshots/stu_1.jpg")));
+        assert!(!snap.exists());
+
+        let trash_dir = tmp.path().join(".trash");
+        assert!(trash_dir.is_dir());
+
+        // Recent trash entry is NOT purged under 7-day retention
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        assert_eq!(purge_expired_trash(tmp.path(), now_ms, TRASH_RETENTION_DAYS), 0);
+
+        // Simulated 8-day-old trash entry IS purged
+        let eight_days_ago = now_ms - 8 * 86_400_000;
+        let old_trash = trash_dir.join(format!("{eight_days_ago}__old_stu.jpg"));
+        fs::write(&old_trash, b"OLD").unwrap();
+        assert_eq!(purge_expired_trash(tmp.path(), now_ms, TRASH_RETENTION_DAYS), 1);
+        assert!(!old_trash.exists());
+
+        assert_eq!(disk_alert_80_bytes(), (data_max_bytes() * 80) / 100);
+        assert_eq!(disk_stop_snapshots_90_bytes(), (data_max_bytes() * 90) / 100);
     }
 }
