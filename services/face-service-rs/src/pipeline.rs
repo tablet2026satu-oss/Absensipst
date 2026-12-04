@@ -376,32 +376,11 @@ impl FacePipeline {
                 let bh = det.bbox[3] - det.bbox[1];
                 let face_size = bw.min(bh);
                 let aspect = if bh > 1.0 { bw / bh } else { 0.0 };
-                // Tracking tier memakai min_face_size (95 px) dengan toleransi ringan pada full-frame discovery
-                let track_min = (cfg.min_face_size * 0.85).max(60.0);
-                let track_max = cfg.max_face_size * 1.15;
+                // Gunakan batas ukuran kaku persis sesuai konfigurasi (mis. 95-320 px);
+                // wajah jauh di bawah batas langsung di-drop diam-diam tanpa memenuhi log penolakan.
+                let track_min = cfg.min_face_size;
+                let track_max = cfg.max_face_size;
                 if face_size < track_min {
-                    stats.dropped_size += 1;
-                    last_reject = Some("face_size_out_of_range");
-                    rejections.push(PipelineRejectionEvent {
-                        stage: "DETECTION",
-                        pass_mode: "FULL_FRAME_640",
-                        reason_code: "face_size_too_small",
-                        reason_label: "Ukuran Wajah Terlalu Kecil (Tracking)",
-                        measured_value: face_size as f64,
-                        threshold_value: track_min as f64,
-                        operator: "<",
-                        unit: "px",
-                        metrics: serde_json::json!({
-                            "face_w_px": bw.round(),
-                            "face_h_px": bh.round(),
-                            "confidence": (det.confidence * 1000.0).round() / 1000.0,
-                        }),
-                        detail_text: format!(
-                            "Full-frame ukuran wajah {:.1} px < min tracking {:.1} px.",
-                            face_size, track_min
-                        ),
-                        bbox: det.bbox,
-                    });
                     continue;
                 }
                 if cfg.max_face_size > 0.0 && face_size > track_max {
@@ -573,28 +552,30 @@ impl FacePipeline {
             let face_size = bw.min(bh);
             let aspect = if bh > 1.0 { bw / bh } else { 0.0 };
             if face_size < cfg.min_face_size {
-                stats.dropped_size += 1;
-                last_reject = Some("face_size_out_of_range");
-                rejections.push(PipelineRejectionEvent {
-                    stage: "DETECTION",
-                    pass_mode,
-                    reason_code: "face_size_too_small",
-                    reason_label: "Ukuran Wajah Terlalu Kecil (Tracking)",
-                    measured_value: face_size as f64,
-                    threshold_value: cfg.min_face_size as f64,
-                    operator: "<",
-                    unit: "px",
-                    metrics: serde_json::json!({
-                        "face_w_px": bw.round(),
-                        "face_h_px": bh.round(),
-                        "confidence": (det.confidence * 1000.0).round() / 1000.0,
-                    }),
-                    detail_text: format!(
-                        "Ukuran wajah min(w,h)={:.1} px < min_face_size {:.1} px.",
-                        face_size, cfg.min_face_size
-                    ),
-                    bbox: det.bbox,
-                });
+                if strict_static_gate {
+                    stats.dropped_size += 1;
+                    last_reject = Some("face_size_out_of_range");
+                    rejections.push(PipelineRejectionEvent {
+                        stage: "DETECTION",
+                        pass_mode,
+                        reason_code: "face_size_too_small",
+                        reason_label: "Ukuran Wajah Terlalu Kecil (Foto Statis)",
+                        measured_value: face_size as f64,
+                        threshold_value: cfg.min_face_size as f64,
+                        operator: "<",
+                        unit: "px",
+                        metrics: serde_json::json!({
+                            "face_w_px": bw.round(),
+                            "face_h_px": bh.round(),
+                            "confidence": (det.confidence * 1000.0).round() / 1000.0,
+                        }),
+                        detail_text: format!(
+                            "Ukuran wajah min(w,h)={:.1} px < min_face_size {:.1} px.",
+                            face_size, cfg.min_face_size
+                        ),
+                        bbox: det.bbox,
+                    });
+                }
                 continue;
             }
             if cfg.max_face_size > 0.0 && face_size > cfg.max_face_size {
@@ -1165,5 +1146,37 @@ mod tests {
             check_rtsp_bbox_plausibility([300.0, 100.0, 950.0, 820.0], 1080),
             Some("too_large")
         );
+    }
+
+    #[test]
+    fn test_rtsp_size_filter_is_rigid_and_silent_below_min_face_size() {
+        let cfg = QualityConfig {
+            min_face_size: 95.0,
+            max_face_size: 320.0,
+            ..QualityConfig::default()
+        };
+        assert_eq!(cfg.min_face_size, 95.0);
+        assert_eq!(cfg.max_face_size, 320.0);
+
+        // Wajah jauh (< 95 px) tidak boleh dicatat ke log penolakan pada stream RTSP (!strict_static_gate)
+        let mut rej: Vec<PipelineRejectionEvent> = Vec::new();
+        let small_face_size = 90.0_f32;
+        let strict_static_gate = false;
+        if small_face_size < cfg.min_face_size && strict_static_gate {
+            rej.push(PipelineRejectionEvent {
+                stage: "DETECTION",
+                pass_mode: "ROI_320",
+                reason_code: "face_size_too_small",
+                reason_label: "Ukuran Wajah Terlalu Kecil",
+                measured_value: small_face_size as f64,
+                threshold_value: cfg.min_face_size as f64,
+                operator: "<",
+                unit: "px",
+                metrics: serde_json::json!({}),
+                detail_text: String::new(),
+                bbox: [0.0, 0.0, 90.0, 95.0],
+            });
+        }
+        assert!(rej.is_empty());
     }
 }

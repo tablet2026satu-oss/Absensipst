@@ -1544,6 +1544,8 @@ async fn process_camera_rgb_frame(
     cfg.min_face_size_snapshot_px = (cfg.min_face_size_snapshot_px * scale_ratio).max(48.0);
     if cam_max_face > 0.0 {
         cfg.max_face_size = (cam_max_face * scale_ratio).max(cfg.min_face_size);
+    } else {
+        cfg.max_face_size = 0.0;
     }
 
     let student_cooldown_sec = env_f64("STUDENT_TRACK_COOLDOWN_SEC")
