@@ -54,6 +54,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/cameras", post(create_camera))
         .route("/api/cameras/probe", post(probe_camera))
         .route("/api/cameras/preview-stream", get(preview_stream))
+        .route("/api/cameras/preview-stop", post(preview_stop))
         .route("/api/cameras/{id}", put(update_camera).delete(delete_camera))
         .route("/api/students/{id}/enroll", post(enroll_student))
         .route("/api/students/enroll-batch", post(enroll_batch))
@@ -418,6 +419,14 @@ async fn update_camera(
         cap_width_patch,
     ) {
         Ok(cam) => {
+            let is_calibration_save = resolusi_patch.is_some()
+                || min_face_patch.is_some()
+                || max_face_patch.is_some()
+                || cap_width_patch.is_some()
+                || fps_patch.is_some();
+            if is_calibration_save {
+                let _ = cancel_all_active_previews();
+            }
             spawn_face_camera_reload(&state);
             Json(json!({ "ok": true, "camera": cam })).into_response()
         }
@@ -641,6 +650,34 @@ async fn probe_camera(
     }
 }
 
+static ACTIVE_PREVIEWS: OnceLock<StdMutex<HashMap<String, (u64, tokio::sync::watch::Sender<bool>)>>> =
+    OnceLock::new();
+
+fn active_previews_map() -> &'static StdMutex<HashMap<String, (u64, tokio::sync::watch::Sender<bool>)>>
+{
+    ACTIVE_PREVIEWS.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn cancel_all_active_previews() -> usize {
+    let map = active_previews_map();
+    let mut stopped = 0usize;
+    if let Ok(mut guard) = map.lock() {
+        for (_, (_, cancel_tx)) in guard.drain() {
+            let _ = cancel_tx.send(true);
+            stopped += 1;
+        }
+    }
+    stopped
+}
+
+async fn preview_stop(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_auth(&state, &headers, Some(&["ADMIN"])) {
+        return resp;
+    }
+    let stopped = cancel_all_active_previews();
+    Json(json!({ "ok": true, "stopped": stopped })).into_response()
+}
+
 async fn preview_stream(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -656,6 +693,10 @@ async fn preview_stream(
         .and_then(|s| s.trim().parse::<i64>().ok())
         .filter(|&id| id > 0);
     let cam = cam_id.and_then(|cid| state.db.get_camera_by_id(cid).ok().flatten());
+    let cam_cap_w = cam
+        .as_ref()
+        .and_then(|c| c.capture_max_width)
+        .map(|v| normalize_capture_max_width(v as f64));
     let raw_url = q
         .rtsp_url
         .as_deref()
@@ -680,17 +721,19 @@ async fn preview_stream(
         .db
         .get_recognition_settings()
         .unwrap_or_else(|_| json!({}));
-    let default_cap_w = settings["capture_max_width"].as_f64().unwrap_or(1920.0) as i64;
+    let default_cap_w = settings["capture_max_width"]
+        .as_f64()
+        .map(normalize_capture_max_width)
+        .unwrap_or(0);
     let max_width = q
         .max_width
         .as_deref()
         .and_then(|s| s.trim().parse::<f64>().ok())
         .map(normalize_capture_max_width)
+        .or(cam_cap_w)
         .unwrap_or(default_cap_w);
 
     static NEXT_PREVIEW_ID: AtomicU64 = AtomicU64::new(1);
-    static ACTIVE_PREVIEWS: OnceLock<StdMutex<HashMap<String, (u64, tokio::sync::watch::Sender<bool>)>>> =
-        OnceLock::new();
 
     struct PreviewStreamGuard {
         key: String,
@@ -708,7 +751,7 @@ async fn preview_stream(
         }
     }
 
-    let previews_map = ACTIVE_PREVIEWS.get_or_init(|| StdMutex::new(HashMap::new()));
+    let previews_map = active_previews_map();
     let stream_id = NEXT_PREVIEW_ID.fetch_add(1, Ordering::Relaxed);
     let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
     if let Ok(mut guard) = previews_map.lock() {
@@ -727,7 +770,7 @@ async fn preview_stream(
     tokio::spawn(async move {
         let _stream_guard = guard;
         let stream_started = Instant::now();
-        let max_stream_duration = Duration::from_secs(15 * 60);
+        let max_stream_duration = Duration::from_secs(5 * 60);
         let mut blocked_bins: HashSet<String> = HashSet::new();
         let mut timeout_flag = "-stimeout".to_string();
 

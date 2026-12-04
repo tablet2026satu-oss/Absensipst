@@ -305,7 +305,7 @@ export const SettingsUsersView: React.FC<SettingsUsersViewProps> = ({
                 min_face_size_tracking_px: normalizedTrackMin,
                 min_face_size_snapshot_px: normalizedSnapMin,
                 max_face_size: normalizedMaxFace,
-                capture_max_width: normalizeCaptureMaxWidth(form.capture_max_width ?? 1920),
+                capture_max_width: normalizeCaptureMaxWidth(form.capture_max_width ?? 0),
                 capture_jpeg_quality: Math.max(50, Math.min(98, Math.round(Number(form.capture_jpeg_quality) || 92))),
               };
               await onSaveSettings(normalizedForm);
@@ -392,7 +392,7 @@ export const SettingsUsersView: React.FC<SettingsUsersViewProps> = ({
                 cameraResolution: '1920x1080',
                 globalMinFaceSize: form.min_face_size_tracking_px ?? form.min_face_size ?? 95,
                 globalMaxFaceSize: form.max_face_size ?? 320,
-                globalCaptureMaxWidth: form.capture_max_width ?? 1920,
+                globalCaptureMaxWidth: form.capture_max_width ?? 0,
               });
               return (
                 <div className="text-[11px] text-slate-500 font-mono mt-1 tabular-nums">
@@ -407,11 +407,11 @@ export const SettingsUsersView: React.FC<SettingsUsersViewProps> = ({
 
           <div className="field-group">
             <label htmlFor="set-capture-width" className="block text-xs text-slate-600 mb-1">
-              Resolusi Capture RTSP ({describeCaptureResolutionMode(form.capture_max_width ?? 1920)})
+              Resolusi Capture RTSP ({describeCaptureResolutionMode(form.capture_max_width ?? 0)})
             </label>
             {(() => {
               const presets = [0, 640, 960, 1280, 1920, 2560, 3840];
-              const curCap = Number(form.capture_max_width ?? 1920);
+              const curCap = Number(form.capture_max_width ?? 0);
               const isCustom = !presets.includes(curCap);
               return (
                 <div className="space-y-1.5">
@@ -420,17 +420,17 @@ export const SettingsUsersView: React.FC<SettingsUsersViewProps> = ({
                     value={isCustom ? 'CUSTOM' : String(curCap)}
                     onChange={(e) => {
                       if (e.target.value === 'CUSTOM') {
-                        updateForm('capture_max_width', isCustom ? curCap : 1920);
+                        updateForm('capture_max_width', isCustom ? curCap : 1280);
                       } else {
                         updateForm('capture_max_width', Number(e.target.value));
                       }
                     }}
                     className="w-full border border-slate-300 rounded px-2.5 py-1.5 text-xs font-mono bg-white"
                   >
-                    <option value="1920">1920 px (Full HD 1080p — Rekomendasi Default)</option>
+                    <option value="0">Asli Kamera / Native — Tanpa Resize (Default)</option>
+                    <option value="1920">1920 px (Full HD 1080p)</option>
                     <option value="2560">2560 px (2K QHD — Jarak Jauh / Tajam)</option>
                     <option value="3840">3840 px (4K UHD)</option>
-                    <option value="0">Asli Kamera / Native (Tanpa Resize)</option>
                     <option value="1280">1280 px (HD 720p)</option>
                     <option value="960">960 px (540p — Hemat Bandwidth)</option>
                     <option value="640">640 px (360p — Hemat CPU)</option>

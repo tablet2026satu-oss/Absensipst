@@ -77,14 +77,18 @@ ENV DEBIAN_FRONTEND=noninteractive \
     BLAZEFACE_FULL_RANGE=0 \
     PIPER_BIN=/usr/local/piper/piper \
     PIPER_MODEL=/app/models/piper/id_ID-news_tts-medium.onnx \
+    OMP_NUM_THREADS=2 \
+    OPENBLAS_NUM_THREADS=1 \
+    MKL_NUM_THREADS=2 \
     LD_LIBRARY_PATH=/app/bin:/usr/lib/x86_64-linux-gnu:/opt/intel/openvino/runtime/lib/intel64
 
 WORKDIR /app
 
-# Runtime libraries, FFmpeg, Supervisor, dan tools jaringan/internet (ping, dig/nslookup, curl, ca-certificates)
+# Runtime libraries, FFmpeg, Supervisor, VA-API GPU drivers (AMD/Intel), dan tools jaringan/internet (ping, dig/nslookup, curl, ca-certificates)
 RUN apt-get update && apt-get install -y --no-install-recommends \
       libgomp1 libstdc++6 supervisor curl openssl ca-certificates tzdata \
       ffmpeg iputils-ping dnsutils unzip gnupg \
+    && (apt-get install -y --no-install-recommends libva2 libva-drm2 mesa-va-drivers || true) \
     && rm -rf /var/lib/apt/lists/*
 
 # Opsional Intel OpenVINO CPU runtime (x86_64): mempercepat SCRFD via dlopen; fallback otomatis ke ONNXRuntime bila tidak tersedia

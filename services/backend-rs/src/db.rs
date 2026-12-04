@@ -500,6 +500,7 @@ pub(crate) fn init_sqlite_connection(sqlite_path: &Path) -> Result<Connection> {
     migrate_settings_v2(&conn)?;
     migrate_settings_v3(&conn)?;
     migrate_settings_v4(&conn)?;
+    migrate_native_resolution_v1(&conn)?;
 
     Ok(conn)
 }
@@ -2426,11 +2427,54 @@ fn migrate_settings_v4(conn: &Connection) -> Result<()> {
     if should_migrate_num(m, "capture_jpeg_quality", &[86.0, 96.0]) {
         m.insert("capture_jpeg_quality".into(), json!(92));
     }
+    if should_migrate_num(m, "capture_max_width", &[1920.0]) {
+        m.insert("capture_max_width".into(), json!(0));
+    }
     m.insert("settings_version".into(), json!(4));
 
     conn.execute(
         "UPDATE settings SET value_json = ?1 WHERE key = 'app_settings'",
         params![serde_json::to_string(&parsed)?],
+    )?;
+    Ok(())
+}
+
+fn migrate_native_resolution_v1(conn: &Connection) -> Result<()> {
+    let already: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM app_state WHERE key = 'migrated_native_resolution_v1'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if already.is_some() {
+        return Ok(());
+    }
+
+    if let Some(raw) = conn
+        .query_row(
+            "SELECT value_json FROM settings WHERE key = 'app_settings'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        if let Ok(mut parsed) = serde_json::from_str::<Value>(&raw) {
+            if let Some(m) = parsed.as_object_mut() {
+                m.insert("capture_max_width".into(), json!(0));
+                conn.execute(
+                    "UPDATE settings SET value_json = ?1 WHERE key = 'app_settings'",
+                    params![serde_json::to_string(&parsed)?],
+                )?;
+            }
+        }
+    }
+
+    conn.execute("UPDATE cameras SET capture_max_width = NULL", [])?;
+    conn.execute(
+        "INSERT INTO app_state (key, value_json, updated_at) VALUES ('migrated_native_resolution_v1', '\"done\"', ?1)
+         ON CONFLICT(key) DO NOTHING",
+        params![Utc::now().to_rfc3339()],
     )?;
     Ok(())
 }

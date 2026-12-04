@@ -354,7 +354,7 @@ pub fn normalize_max_face_size(raw: f64, min_face_size: i64) -> i64 {
 
 pub fn normalize_capture_max_width(raw: f64) -> i64 {
     if !raw.is_finite() {
-        return 1920;
+        return 0;
     }
     let rounded = raw.round() as i64;
     if rounded <= 0 {
@@ -503,18 +503,20 @@ pub fn build_ffmpeg_live_preview_args(
     timeout_flag: &str,
     max_width: i64,
 ) -> Vec<String> {
-    let effective_w = if max_width >= 320 {
-        max_width.min(3840)
+    let vf_opt: Option<String> = if max_width >= 320 {
+        let effective_w = max_width.min(7680);
+        let scale = format!("scale='min({effective_w},iw)':-2");
+        if fps_mode == "native" {
+            Some(scale)
+        } else {
+            Some(format!("fps=5,{scale}"))
+        }
+    } else if fps_mode == "native" {
+        None
     } else {
-        1920
+        Some("fps=5".to_string())
     };
-    let scale = format!("scale='min({effective_w},iw)':-2");
-    let vf = if fps_mode == "native" {
-        scale
-    } else {
-        format!("fps=5,{scale}")
-    };
-    vec![
+    let mut args = vec![
         "-hide_banner".to_string(),
         "-loglevel".to_string(),
         "error".to_string(),
@@ -535,8 +537,12 @@ pub fn build_ffmpeg_live_preview_args(
         "-an".to_string(),
         "-sn".to_string(),
         "-dn".to_string(),
-        "-vf".to_string(),
-        vf,
+    ];
+    if let Some(vf) = vf_opt {
+        args.push("-vf".to_string());
+        args.push(vf);
+    }
+    args.extend([
         "-q:v".to_string(),
         "2".to_string(),
         "-f".to_string(),
@@ -544,7 +550,8 @@ pub fn build_ffmpeg_live_preview_args(
         "-vcodec".to_string(),
         "mjpeg".to_string(),
         "pipe:1".to_string(),
-    ]
+    ]);
+    args
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1439,5 +1446,30 @@ mod tests {
         idx.clear();
         assert!(!idx.is_initialized());
         assert!(idx.is_empty());
+    }
+
+    #[test]
+    fn test_native_capture_width_default_and_preview_args() {
+        assert_eq!(normalize_capture_max_width(f64::NAN), 0);
+        assert_eq!(normalize_capture_max_width(0.0), 0);
+        assert_eq!(normalize_capture_max_width(1921.0), 1920);
+
+        let args_native = build_ffmpeg_live_preview_args(
+            "rtsp://admin:pass@10.0.0.5/ch1",
+            "native",
+            "-stimeout",
+            0,
+        );
+        assert!(!args_native.iter().any(|a| a.contains("scale=")));
+        assert!(!args_native.iter().any(|a| a == "-vf"));
+
+        let args_5fps_native = build_ffmpeg_live_preview_args(
+            "rtsp://admin:pass@10.0.0.5/ch1",
+            "5",
+            "-stimeout",
+            0,
+        );
+        assert!(args_5fps_native.contains(&"fps=5".to_string()));
+        assert!(!args_5fps_native.iter().any(|a| a.contains("scale=")));
     }
 }

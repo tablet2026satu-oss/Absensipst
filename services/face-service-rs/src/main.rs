@@ -25,6 +25,7 @@ use tokio::sync::{Mutex, RwLock};
 mod align;
 mod arcface;
 mod blazeface;
+mod hardware;
 mod landmarker;
 mod pipeline;
 mod quality;
@@ -129,6 +130,9 @@ impl PipelinePool {
 #[derive(Clone)]
 struct AppState {
     pipeline_pool: Arc<PipelinePool>,
+    http_client: reqwest::Client,
+    hw_profile: Arc<hardware::HardwareProfile>,
+    pipeline_pool_size: usize,
     detector_name: &'static str,
     detector_runtime: &'static str,
     landmarker_loaded: bool,
@@ -753,6 +757,12 @@ async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         "rtsp_ingest": "retina_h264+ffmpeg_fallback",
         "landmarker_loaded": has_lmk,
         "rust_accel": true,
+        "cpu_cores": state.hw_profile.cpu_physical_cores,
+        "cpu_threads": state.hw_profile.cpu_logical_threads,
+        "pool_size": state.pipeline_pool_size,
+        "gpu_vendor": state.hw_profile.gpu_vendor.as_str(),
+        "gpu_name": state.hw_profile.gpu_name,
+        "hwaccel_mode": state.hw_profile.hwaccel_mode,
         "active_camera_workers": cams,
         "gallery_size": g_size,
         "web_backend_url": url,
@@ -841,7 +851,7 @@ async fn enroll_or_embed(
         spawn_post_rejection_logs(
             url,
             state.internal_token.clone(),
-            reqwest::Client::new(),
+            state.http_client.clone(),
             logs,
         );
 
@@ -928,7 +938,7 @@ async fn compare_faces(
         spawn_post_rejection_logs(
             url,
             state.internal_token.clone(),
-            reqwest::Client::new(),
+            state.http_client.clone(),
             logs,
         );
         return Err((
@@ -952,7 +962,7 @@ async fn compare_faces(
         spawn_post_rejection_logs(
             url,
             state.internal_token.clone(),
-            reqwest::Client::new(),
+            state.http_client.clone(),
             vec![serde_json::json!({
                 "created_at": now_wib_str(),
                 "camera_id": 0,
@@ -987,12 +997,7 @@ async fn compare_faces(
 
 async fn sync_gallery_and_settings(state: &AppState) {
     let url = state.backend_url.read().await.clone();
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .unwrap_or_default();
-
-    let mut req = client.get(format!("{url}/api/internal/gallery"));
+    let mut req = state.http_client.get(format!("{url}/api/internal/gallery"));
     if !state.internal_token.is_empty() {
         req = req.header("X-Internal-Token", &state.internal_token);
     }
@@ -1043,12 +1048,7 @@ async fn sync_gallery_and_settings(state: &AppState) {
 
 async fn refresh_camera_workers(state: &AppState) -> usize {
     let url = state.backend_url.read().await.clone();
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .unwrap_or_default();
-
-    let mut req = client.get(format!("{url}/api/internal/cameras"));
+    let mut req = state.http_client.get(format!("{url}/api/internal/cameras"));
     if !state.internal_token.is_empty() {
         req = req.header("X-Internal-Token", &state.internal_token);
     }
@@ -1488,6 +1488,7 @@ async fn process_camera_rgb_frame(
     state: &AppState,
     cam: &CameraItem,
     fps: u32,
+    req_cap_w: u32,
     ingest_mode: &str,
     rgb: &Arc<RgbImage>,
     tracker: &mut IoUTracker,
@@ -1513,7 +1514,9 @@ async fn process_camera_rgb_frame(
         let eff_fps = (delta_frames as f64) / dt_fps.max(0.1);
         metrics.measured_fps = eff_fps;
         tracing::info!(
-            "Camera #{cam_id}: effective_fps={eff_fps:.2} (frames_decoded_10s={delta_frames}, total_decoded={}, detector={}, runtime={}, active_tracks={})",
+            "Camera #{cam_id}: effective_fps={eff_fps:.2} ({}x{}, frames_decoded_10s={delta_frames}, total_decoded={}, detector={}, runtime={}, active_tracks={})",
+            rgb.width(),
+            rgb.height(),
             metrics.frames_decoded,
             state.detector_name,
             state.detector_runtime,
@@ -1527,11 +1530,15 @@ async fn process_camera_rgb_frame(
     let s_raw_now = state.settings_raw.read().await.clone();
     let cam_min_face = cam.min_face_size.unwrap_or(cfg.min_face_size).max(16.0);
     let cam_max_face = cam.max_face_size.unwrap_or(cfg.max_face_size);
-    let nom_w = parse_camera_width(cam.resolusi.as_deref());
-    let scale_ratio = if nom_w > 0.0 && (rgb.width() as f32) < nom_w {
-        ((rgb.width() as f32) / nom_w).clamp(0.1, 1.0)
-    } else {
+    let scale_ratio = if req_cap_w == 0 {
         1.0
+    } else {
+        let nom_w = parse_camera_width(cam.resolusi.as_deref());
+        if nom_w > 0.0 && (rgb.width() as f32) < nom_w {
+            ((rgb.width() as f32) / nom_w).clamp(0.1, 1.0)
+        } else {
+            1.0
+        }
     };
     cfg.min_face_size = (cam_min_face * scale_ratio).max(16.0);
     cfg.min_face_size_snapshot_px = (cfg.min_face_size_snapshot_px * scale_ratio).max(48.0);
@@ -2102,10 +2109,7 @@ async fn run_rtsp_camera_worker(
     let mut tracker = IoUTracker::new(0.25, 2.5, DEFAULT_STUDENT_COOLDOWN_SEC);
     let mut vote_buf = TrackVoteBuffer::new();
     let mut best_of_n = BestOfNBuffer::new(12);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(4))
-        .build()
-        .unwrap_or_default();
+    let client = state.http_client.clone();
     let mut metrics = CameraWorkerMetrics::new(now_epoch_sec());
     let mut use_ffmpeg = false;
 
@@ -2113,7 +2117,12 @@ async fn run_rtsp_camera_worker(
         let s_raw = state.settings_raw.read().await.clone();
         let req_cap_w = cam.capture_max_width.unwrap_or(s_raw.capture_max_width);
         let ingest_mode = if use_ffmpeg {
-            "ffmpeg_rtsp"
+            match state.hw_profile.hwaccel_mode {
+                "nvidia_cuda" => "ffmpeg_nvidia_cuda",
+                "amd_vaapi" => "ffmpeg_amd_vaapi",
+                "intel_vaapi" => "ffmpeg_intel_vaapi",
+                _ => "ffmpeg_rtsp",
+            }
         } else {
             "retina_h264"
         };
@@ -2121,6 +2130,8 @@ async fn run_rtsp_camera_worker(
         let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<Arc<RgbImage>>(2);
         let mut producer_stop = stop_rx.clone();
         let rtsp_url_clone = cam.rtsp_url.clone();
+        let hwaccel = state.hw_profile.ffmpeg_hwaccel;
+        let hwaccel_device = state.hw_profile.ffmpeg_hwaccel_device.clone();
         let producer_handle = tokio::spawn(async move {
             if use_ffmpeg {
                 rtsp::run_ffmpeg_rtsp_session(
@@ -2128,6 +2139,8 @@ async fn run_rtsp_camera_worker(
                     &rtsp_url_clone,
                     fps,
                     req_cap_w,
+                    hwaccel,
+                    hwaccel_device.as_deref(),
                     &mut producer_stop,
                     frame_tx,
                 )
@@ -2157,6 +2170,7 @@ async fn run_rtsp_camera_worker(
                 &state,
                 &cam,
                 fps,
+                req_cap_w,
                 ingest_mode,
                 &rgb,
                 &mut tracker,
@@ -2477,10 +2491,51 @@ mod tests {
     }
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
 
+    let phys_cores = num_cpus::get_physical().max(1);
+    let tokio_workers = std::env::var("FACE_TOKIO_WORKERS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or_else(|| phys_cores.clamp(2, 4))
+        .clamp(1, 8);
+    let pool_size = std::env::var("FACE_PIPELINE_POOL_SIZE")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or_else(|| {
+            if phys_cores >= 8 {
+                3
+            } else if phys_cores >= 4 {
+                2
+            } else {
+                1
+            }
+        })
+        .max(1);
+    let max_blocking = std::env::var("FACE_MAX_BLOCKING_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or_else(|| (pool_size * 2 + 10).clamp(8, 20))
+        .clamp(4, 32);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(tokio_workers)
+        .max_blocking_threads(max_blocking)
+        .thread_keep_alive(Duration::from_secs(15))
+        .thread_name("face-rs")
+        .enable_all()
+        .build()?;
+
+    rt.block_on(async_main(phys_cores, pool_size, tokio_workers, max_blocking))
+}
+
+async fn async_main(
+    phys_cores: usize,
+    pool_size: usize,
+    tokio_workers: usize,
+    max_blocking: usize,
+) -> anyhow::Result<()> {
     let model_dir = std::env::var("MEDIAPIPE_MODEL_DIR")
         .unwrap_or_else(|_| "/app/models/mediapipe_arcface".to_string());
     let requested_full_range =
@@ -2518,16 +2573,13 @@ async fn main() -> anyhow::Result<()> {
     });
     let face_port = std::env::var("FACE_PORT").unwrap_or_else(|_| "8001".into());
 
-    let phys_cores = num_cpus::get_physical().max(1);
-    let pool_size = std::env::var("FACE_PIPELINE_POOL_SIZE")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or_else(|| phys_cores.saturating_sub(1).clamp(1, 3))
-        .max(1);
+    let ffmpeg_bin = rtsp::resolve_ffmpeg_bin();
+    let hw_profile = Arc::new(hardware::detect_hardware_profile(&ffmpeg_bin));
+
     let intra_threads = std::env::var("FACE_INTRA_THREADS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or_else(|| (phys_cores / pool_size).clamp(2, 4))
+        .unwrap_or_else(|| (phys_cores / pool_size).clamp(2, 3))
         .max(1);
     let mut pipelines = Vec::with_capacity(pool_size);
     for _ in 0..pool_size {
@@ -2547,21 +2599,34 @@ async fn main() -> anyhow::Result<()> {
     apply_backend_settings_env_overrides(&mut default_settings);
     let default_quality = QualityConfig::from(&default_settings);
     tracing::info!(
-        "face-service-rs v4 config: cores={}, pool={}, intra_threads={}, runtime={}, min_track={:.0}px, min_snap={:.0}px, ioi_min={:.0}px, vote_win={:.1}s, jpeg={}",
-        phys_cores,
+        "face-service-rs v4 hardware: cpu={}c/{}t, gpu={} ({}), hwaccel={}, tokio_workers={}, max_blocking={}, pool={}, intra_threads={}, runtime={}, capture_max_width={}, min_track={:.0}px, min_snap={:.0}px",
+        hw_profile.cpu_physical_cores,
+        hw_profile.cpu_logical_threads,
+        hw_profile.gpu_vendor.as_str(),
+        hw_profile.gpu_name,
+        hw_profile.hwaccel_mode,
+        tokio_workers,
+        max_blocking,
         pool_size,
         intra_threads,
         detector_runtime,
+        default_settings.capture_max_width,
         default_settings.min_face_size_tracking_px,
-        default_settings.min_face_size_snapshot_px,
-        default_settings.ioi_min_px,
-        default_settings.vote_window_sec,
-        default_settings.capture_jpeg_quality
+        default_settings.min_face_size_snapshot_px
     );
+
+    let http_client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .pool_max_idle_per_host(4)
+        .build()
+        .unwrap_or_default();
 
     let gallery_index = Arc::new(GalleryIndex::new()?);
     let state = AppState {
         pipeline_pool: Arc::new(PipelinePool::new(pipelines)),
+        http_client,
+        hw_profile,
+        pipeline_pool_size: pool_size,
         detector_name,
         detector_runtime,
         landmarker_loaded,

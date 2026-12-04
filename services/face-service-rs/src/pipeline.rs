@@ -1158,7 +1158,7 @@ mod tests {
             Some("aspect_ratio")
         );
         assert_eq!(
-            check_rtsp_bbox_plausibility([500.0, 990.0, 640.0, 1070.0], 1080),
+            check_rtsp_bbox_plausibility([500.0, 970.0, 590.0, 1070.0], 1080),
             Some("position_y")
         );
         assert_eq!(

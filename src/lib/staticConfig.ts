@@ -292,34 +292,41 @@ export function buildFfmpegLivePreviewArgs(params: {
   const mode: LivePreviewFpsMode = params.fpsMode === 'native' ? 'native' : '5';
   const timeoutFlag = params.timeoutFlag === '-rw_timeout' ? '-rw_timeout' : '-stimeout';
   const rawW = Number(params.maxWidth);
-  const effectiveMaxWidth = Number.isFinite(rawW) && rawW >= 320 ? Math.min(3840, Math.round(rawW)) : 1920;
+  const effectiveMaxWidth = Number.isFinite(rawW) && rawW >= 320 ? Math.min(7680, Math.round(rawW)) : 0;
 
-  const scaleFilter = `scale='min(${effectiveMaxWidth},iw)':-2`;
-  const vf = mode === 'native' ? scaleFilter : `fps=5,${scaleFilter}`;
+  const vf =
+    effectiveMaxWidth > 0
+      ? mode === 'native'
+        ? `scale='min(${effectiveMaxWidth},iw)':-2`
+        : `fps=5,scale='min(${effectiveMaxWidth},iw)':-2`
+      : mode === 'native'
+        ? null
+        : 'fps=5';
+
+  const args = [
+    '-hide_banner',
+    '-loglevel',
+    'error',
+    '-rtsp_transport',
+    'tcp',
+    timeoutFlag,
+    '7000000',
+    '-i',
+    params.url,
+    ...(vf ? ['-vf', vf] : []),
+    '-q:v',
+    '2',
+    '-f',
+    'image2pipe',
+    '-vcodec',
+    'mjpeg',
+    'pipe:1',
+  ];
 
   return {
     mode,
     effectiveMaxWidth,
-    args: [
-      '-hide_banner',
-      '-loglevel',
-      'error',
-      '-rtsp_transport',
-      'tcp',
-      timeoutFlag,
-      '7000000',
-      '-i',
-      params.url,
-      '-vf',
-      vf,
-      '-q:v',
-      '2',
-      '-f',
-      'image2pipe',
-      '-vcodec',
-      'mjpeg',
-      'pipe:1',
-    ],
+    args,
   };
 }
 

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Crosshair,
@@ -10,10 +10,12 @@ import {
   X,
 } from 'lucide-react';
 import {
+  CALIBRATION_IDLE_TIMEOUT_SEC,
   computeCalibratedMinFacePx,
   describeCaptureResolutionMode,
   formatDetectorRuntimeLabel,
   formatEffectiveFpsLabel,
+  formatIdleCountdownMmSs,
   formatManualResolution,
   maskRtspCredentials,
   normalizeCaptureMaxWidth,
@@ -47,6 +49,7 @@ interface CamerasGatesViewProps {
   onToggleCamera: (id: number, aktif: boolean) => Promise<void>;
   onDeleteCamera: (id: number) => Promise<void>;
   onProbeCamera: (payload: { camera_id?: number; rtsp_url?: string }) => Promise<RtspProbeResult>;
+  onStopPreview?: () => Promise<void>;
   onOpenPanggil: (camId: number) => void;
 }
 
@@ -63,6 +66,7 @@ export const CamerasGatesView: React.FC<CamerasGatesViewProps> = ({
   onToggleCamera,
   onDeleteCamera,
   onProbeCamera,
+  onStopPreview,
   onOpenPanggil,
 }) => {
   const [namaGerbang, setNamaGerbang] = useState('');
@@ -96,11 +100,62 @@ export const CamerasGatesView: React.FC<CamerasGatesViewProps> = ({
   const [calFacePx, setCalFacePx] = useState(95);
   const [calMaxFacePx, setCalMaxFacePx] = useState(0);
   const [calCapMode, setCalCapMode] = useState<'GLOBAL' | 'CUSTOM' | 'PRESET'>('GLOBAL');
-  const [calCapWidth, setCalCapWidth] = useState(1920);
+  const [calCapWidth, setCalCapWidth] = useState(0);
   const [calSaving, setCalSaving] = useState(false);
   const [reticlePos, setReticlePos] = useState<{ xPct: number; yPct: number }>({ xPct: 50, yPct: 58 });
+  const [cleanupNotice, setCleanupNotice] = useState('');
+  const [idleRemainingSec, setIdleRemainingSec] = useState(CALIBRATION_IDLE_TIMEOUT_SEC);
+  const idleDeadlineRef = useRef<number>(Date.now() + CALIBRATION_IDLE_TIMEOUT_SEC * 1000);
+  const lastActivityPingRef = useRef<number>(0);
+  const previewOpenRef = useRef<boolean>(false);
+
+  const stopServerPreview = useCallback(async () => {
+    try {
+      if (onStopPreview) {
+        await onStopPreview();
+      } else {
+        await fetch('/api/cameras/preview-stop', { method: 'POST', keepalive: true });
+      }
+    } catch {
+      // ignore transient cleanup failure
+    }
+  }, [onStopPreview]);
+
+  const resetIdleTimer = useCallback(() => {
+    idleDeadlineRef.current = Date.now() + CALIBRATION_IDLE_TIMEOUT_SEC * 1000;
+    setIdleRemainingSec(CALIBRATION_IDLE_TIMEOUT_SEC);
+  }, []);
+
+  const closePreviewOnly = useCallback(
+    (noticeMsg?: string) => {
+      setAutoRefresh(false);
+      setPreviewTarget(null);
+      setPreviewData(null);
+      setProbeError('');
+      setStreamError('');
+      if (noticeMsg) setCleanupNotice(noticeMsg);
+      void stopServerPreview();
+    },
+    [stopServerPreview]
+  );
+
+  const closeCalibrationAndPreview = useCallback(
+    async (noticeMsg?: string) => {
+      setCalCamId(null);
+      setAutoRefresh(false);
+      setPreviewTarget(null);
+      setPreviewData(null);
+      setProbeError('');
+      setStreamError('');
+      if (noticeMsg) setCleanupNotice(noticeMsg);
+      await stopServerPreview();
+    },
+    [stopServerPreview]
+  );
 
   const openCalibrationForCamera = (cam: Camera) => {
+    setCleanupNotice('');
+    resetIdleTimer();
     const parsed = parseResolutionDimensions(cam.resolusi);
     setCalCamId(cam.id);
     setCalWidth(parsed.width);
@@ -122,7 +177,7 @@ export const CamerasGatesView: React.FC<CamerasGatesViewProps> = ({
     }
     if (cam.capture_max_width === null || cam.capture_max_width === undefined) {
       setCalCapMode('GLOBAL');
-      setCalCapWidth(db.settings.capture_max_width ?? 1920);
+      setCalCapWidth(db.settings.capture_max_width ?? 0);
     } else if (PRESET_CAPTURE_WIDTHS.includes(cam.capture_max_width)) {
       setCalCapMode('PRESET');
       setCalCapWidth(cam.capture_max_width);
@@ -133,6 +188,8 @@ export const CamerasGatesView: React.FC<CamerasGatesViewProps> = ({
   };
 
   const runProbe = async (target: { label: string; camera_id?: number; rtsp_url?: string }, updateDraftMeta = false) => {
+    setCleanupNotice('');
+    resetIdleTimer();
     setProbing(true);
     setProbeError('');
     setStreamError('');
@@ -159,6 +216,64 @@ export const CamerasGatesView: React.FC<CamerasGatesViewProps> = ({
       setProbing(false);
     }
   };
+
+  useEffect(() => {
+    previewOpenRef.current = Boolean(previewTarget && previewData?.online && previewMode !== 'snapshot');
+  }, [previewTarget, previewData, previewMode]);
+
+  useEffect(() => {
+    return () => {
+      if (previewOpenRef.current) {
+        fetch('/api/cameras/preview-stop', { method: 'POST', keepalive: true }).catch(() => {});
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const isCalOrPreviewOpen = calCamId !== null || previewTarget !== null;
+    if (!isCalOrPreviewOpen) return;
+
+    resetIdleTimer();
+
+    const onActivity = () => {
+      const now = Date.now();
+      if (now - lastActivityPingRef.current >= 1000) {
+        lastActivityPingRef.current = now;
+        idleDeadlineRef.current = now + CALIBRATION_IDLE_TIMEOUT_SEC * 1000;
+        setIdleRemainingSec(CALIBRATION_IDLE_TIMEOUT_SEC);
+      }
+    };
+
+    const events: Array<keyof WindowEventMap> = [
+      'mousemove',
+      'mousedown',
+      'keydown',
+      'touchstart',
+      'scroll',
+      'input',
+      'change',
+    ];
+    for (const evt of events) {
+      window.addEventListener(evt, onActivity, { passive: true });
+    }
+
+    const tick = window.setInterval(() => {
+      const remSec = Math.max(0, Math.ceil((idleDeadlineRef.current - Date.now()) / 1000));
+      setIdleRemainingSec(remSec);
+      if (remSec <= 0) {
+        void closeCalibrationAndPreview(
+          'Panel kalibrasi & live preview ditutup otomatis setelah 5 menit idle untuk membersihkan proses server.'
+        );
+      }
+    }, 1000);
+
+    return () => {
+      for (const evt of events) {
+        window.removeEventListener(evt, onActivity);
+      }
+      window.clearInterval(tick);
+    };
+  }, [calCamId, previewTarget, resetIdleTimer, closeCalibrationAndPreview]);
 
   useEffect(() => {
     if (previewMode !== 'snapshot' || !autoRefresh || !previewTarget) return;
@@ -233,6 +348,9 @@ export const CamerasGatesView: React.FC<CamerasGatesViewProps> = ({
           : null,
         capture_max_width: calEffectiveCapSetting,
       });
+      await closeCalibrationAndPreview(
+        `Kalibrasi kamera ${calCamera.nama_kamera} disimpan & proses preview dibersihkan otomatis.`
+      );
     } finally {
       setCalSaving(false);
     }
@@ -251,6 +369,22 @@ export const CamerasGatesView: React.FC<CamerasGatesViewProps> = ({
 
   return (
     <div className="space-y-6">
+      {cleanupNotice && (
+        <div
+          role="status"
+          className="flex items-center justify-between gap-3 bg-slate-50 border border-slate-300 rounded-md px-4 py-2.5 text-xs text-slate-700"
+        >
+          <span>{cleanupNotice}</span>
+          <button
+            type="button"
+            onClick={() => setCleanupNotice('')}
+            aria-label="Tutup Pemberitahuan"
+            className="text-slate-400 hover:text-slate-700"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <section className="bg-white border border-slate-200 rounded-lg p-5">
           <h2 className="text-sm font-semibold text-slate-900 mb-3">Tambah Gerbang Sekolah</h2>
@@ -388,17 +522,23 @@ export const CamerasGatesView: React.FC<CamerasGatesViewProps> = ({
                 <span className="truncate">Kalibrasi Manual Resolusi &amp; Bounding Wajah — {calCamera.nama_kamera}</span>
               </h2>
               <p className="text-xs text-slate-500 mt-0.5">
-                Atur resolusi kamera &amp; ukuran wajah minimal (mulai 320 px agar lebar, tidak pecah/blur). Sistem otomatis mengambil wajah terbesar &amp; terbaik.
+                Atur resolusi kamera (Native CCTV siap 4MP–8MP) &amp; ukuran wajah minimal (default 95 px; 120–160 px untuk CCTV 2–4m). Sistem otomatis mengambil wajah terbesar &amp; terbaik, lalu menutup preview setelah simpan atau 5 menit idle.
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => setCalCamId(null)}
-              aria-label="Tutup Panel Kalibrasi"
-              className="shrink-0 p-1.5 text-slate-500 hover:text-slate-900 border border-slate-200 rounded-md"
-            >
-              <X className="w-4 h-4" />
-            </button>
+            <div className="flex items-center gap-2 shrink-0">
+              <span className="text-[11px] font-mono text-slate-500 tabular-nums border border-slate-200 bg-slate-50 px-2 py-1 rounded">
+                Auto-tutup idle {formatIdleCountdownMmSs(idleRemainingSec)}
+              </span>
+              <button
+                type="button"
+                onClick={() => void closeCalibrationAndPreview()}
+                aria-label="Tutup Panel Kalibrasi & Bersihkan Preview"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-md"
+              >
+                <X className="w-3.5 h-3.5" />
+                Tutup &amp; Bersihkan
+              </button>
+            </div>
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
@@ -701,7 +841,7 @@ export const CamerasGatesView: React.FC<CamerasGatesViewProps> = ({
                   className="w-full border border-slate-300 rounded px-2.5 py-1.5 text-xs font-mono bg-white"
                 >
                   <option value="GLOBAL">
-                    Ikuti Global ({describeCaptureResolutionMode(db.settings.capture_max_width ?? 1920)})
+                    Ikuti Global ({describeCaptureResolutionMode(db.settings.capture_max_width ?? 0)})
                   </option>
                   <option value="0">Native Kamera (Asli {calStats.cameraWidth}×{calStats.cameraHeight} — Tanpa Resize)</option>
                   <option value="640">640 px (360p)</option>
@@ -764,10 +904,10 @@ export const CamerasGatesView: React.FC<CamerasGatesViewProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setCalCamId(null)}
+                  onClick={() => void closeCalibrationAndPreview()}
                   className="px-4 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md"
                 >
-                  Batal
+                  Tutup
                 </button>
               </div>
             </form>
@@ -875,19 +1015,17 @@ export const CamerasGatesView: React.FC<CamerasGatesViewProps> = ({
                 <RefreshCw className={`w-3.5 h-3.5 ${probing ? 'animate-spin' : ''}`} />
                 {previewMode === 'snapshot' ? 'Refresh Frame' : 'Sambungkan Ulang'}
               </button>
+              <span className="text-[11px] font-mono text-slate-500 tabular-nums px-1.5">
+                Idle {formatIdleCountdownMmSs(idleRemainingSec)}
+              </span>
               <button
                 type="button"
                 aria-label="Tutup Preview RTSP"
-                onClick={() => {
-                  setAutoRefresh(false);
-                  setPreviewTarget(null);
-                  setPreviewData(null);
-                  setProbeError('');
-                  setStreamError('');
-                }}
-                className="p-1.5 text-slate-500 hover:text-slate-900 border border-slate-200 rounded-md"
+                onClick={() => closePreviewOnly()}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-md"
               >
-                <X className="w-4 h-4" />
+                <X className="w-3.5 h-3.5" />
+                Tutup Preview
               </button>
             </div>
           </div>

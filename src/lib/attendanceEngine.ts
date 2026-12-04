@@ -1088,7 +1088,7 @@ export function normalizeMinSnapshotQuality(rawValue: unknown): number {
 
 export function normalizeCaptureMaxWidth(rawValue: unknown): number {
   const num = Number(rawValue);
-  if (!Number.isFinite(num)) return 1920;
+  if (!Number.isFinite(num)) return 0;
   const rounded = Math.round(num);
   if (rounded <= 0) return 0; // 0 = Resolusi asli kamera (Native tanpa resize)
   const clamped = Math.min(7680, Math.max(320, rounded));
@@ -1316,4 +1316,12 @@ export function formatEffectiveFpsLabel(measuredFps: number, targetFps?: number 
   return safeMeasured.toFixed(1);
 }
 
+export const CALIBRATION_IDLE_TIMEOUT_SEC = 5 * 60;
+
+export function formatIdleCountdownMmSs(remainingSec: number): string {
+  const clamped = Math.max(0, Math.floor(Number.isFinite(remainingSec) ? remainingSec : 0));
+  const mins = Math.floor(clamped / 60);
+  const secs = clamped % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
 

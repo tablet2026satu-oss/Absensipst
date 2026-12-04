@@ -217,6 +217,14 @@ test('buildFfmpegLivePreviewArgs builds 5fps and native RTSP stream filters safe
   assert.ok(resNative.args.includes("scale='min(960,iw)':-2"));
   assert.equal(resNative.args.some((a) => a.includes('fps=')), false);
   assert.ok(resNative.args.includes('-rw_timeout'));
+
+  const resNativeFull = buildFfmpegLivePreviewArgs({
+    url: 'rtsp://admin:pass@10.0.0.5:554/ch1',
+    fpsMode: 'native',
+    timeoutFlag: '-stimeout',
+  });
+  assert.equal(resNativeFull.effectiveMaxWidth, 0);
+  assert.equal(resNativeFull.args.some((a) => a.includes('scale=') || a === '-vf'), false);
 });
 
 test('extractRgbaLumaSample and computeFrameMotionDeltaRatio distinguish static vs changed frames', () => {

@@ -561,7 +561,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               </strong>
             </span>
             <span className="text-slate-600">
-              Capture: <strong className="text-slate-900">{describeCaptureResolutionMode(workerStatus?.capture_max_width ?? db.settings.capture_max_width ?? 1920)}</strong> · Min–Max Wajah:{' '}
+              Capture: <strong className="text-slate-900">{describeCaptureResolutionMode(workerStatus?.capture_max_width ?? db.settings.capture_max_width ?? 0)}</strong> · Min–Max Wajah:{' '}
               <strong className="text-slate-900 tabular-nums">
                 {db.settings.min_face_size}
                 {(db.settings.max_face_size ?? 0) > 0 ? `–${db.settings.max_face_size}` : '+'} px

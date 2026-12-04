@@ -602,7 +602,7 @@ test('pixel capture helpers normalize width, JPEG quality, FFmpeg filter, and de
   assert.equal(normalizeMinFaceSize(9999), 4096);
   assert.equal(normalizeMinFaceSize(75.4), 75);
 
-  assert.equal(normalizeCaptureMaxWidth(undefined), 1920);
+  assert.equal(normalizeCaptureMaxWidth(undefined), 0);
   assert.equal(normalizeCaptureMaxWidth(0), 0);
   assert.equal(normalizeCaptureMaxWidth(-50), 0);
   assert.equal(normalizeCaptureMaxWidth(1921), 1920);
@@ -880,4 +880,12 @@ test('formatDetectorRuntimeLabel and formatEffectiveFpsLabel format runtime and 
   assert.equal(formatEffectiveFpsLabel(4.8, undefined), '4.8');
 });
 
+test('CALIBRATION_IDLE_TIMEOUT_SEC is 300s and formatIdleCountdownMmSs formats cleanly', async () => {
+  const { CALIBRATION_IDLE_TIMEOUT_SEC, formatIdleCountdownMmSs } = await import('./attendanceEngine');
+  assert.equal(CALIBRATION_IDLE_TIMEOUT_SEC, 300);
+  assert.equal(formatIdleCountdownMmSs(300), '05:00');
+  assert.equal(formatIdleCountdownMmSs(65), '01:05');
+  assert.equal(formatIdleCountdownMmSs(9), '00:09');
+  assert.equal(formatIdleCountdownMmSs(-4), '00:00');
+});
 

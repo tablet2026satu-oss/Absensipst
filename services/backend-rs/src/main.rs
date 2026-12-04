@@ -94,13 +94,31 @@ async fn sync_face_service_runtime(state: &AppState, consecutive_failures: &mut 
     true
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
             std::env::var("RUST_LOG").unwrap_or_else(|_| "absensi_backend_rs=info".to_string()),
         )
         .init();
+
+    let workers = std::env::var("BACKEND_TOKIO_WORKERS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(4)
+        .clamp(2, 8);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .max_blocking_threads(16)
+        .thread_keep_alive(Duration::from_secs(15))
+        .thread_name("backend-rs")
+        .enable_all()
+        .build()
+        .expect("Gagal membuat runtime Tokio backend-rs");
+
+    rt.block_on(async_main());
+}
+
+async fn async_main() {
 
     let cfg = AppConfig::from_env();
     let db = DbPool::open(&cfg.sqlite_file)

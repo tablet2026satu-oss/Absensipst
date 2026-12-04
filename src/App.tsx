@@ -802,6 +802,9 @@ export default function App() {
                 notify(`Kamera RTSP ONLINE (${res.codec} ${res.resolusi} @ ${res.fps} FPS, ${res.latency_ms} ms).`);
                 return res;
               }}
+              onStopPreview={async () => {
+                await apiPost('/api/cameras/preview-stop', {});
+              }}
               onOpenPanggil={(camId) => navigateRoute('panggil', camId)}
             />
           )}

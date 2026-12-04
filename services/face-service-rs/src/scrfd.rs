@@ -67,7 +67,9 @@ pub fn fill_scrfd_letterbox_input(resized: &RgbImage, sz: u32) -> Array4<f32> {
 }
 
 pub struct ScrfdDetector {
-    session: Session,
+    session: Option<Session>,
+    model_path: String,
+    intra_threads: usize,
     ov_req: Option<InferRequest>,
     pub backend_name: &'static str,
     full_input_size: u32,
@@ -77,14 +79,16 @@ pub struct ScrfdDetector {
     ov_warned_err: bool,
 }
 
+fn build_ort_scrfd_session(model_path: &str, intra_threads: usize) -> Result<Session> {
+    Session::builder()?
+        .with_intra_threads(intra_threads.max(1))?
+        .with_inter_threads(1)?
+        .commit_from_file(model_path)
+        .with_context(|| format!("Gagal memuat model InsightFace SCRFD ONNX: {model_path}"))
+}
+
 impl ScrfdDetector {
     pub fn load(model_path: &str, intra_threads: usize) -> Result<Self> {
-        let session = Session::builder()?
-            .with_intra_threads(intra_threads.max(1))?
-            .with_inter_threads(1)?
-            .commit_from_file(model_path)
-            .with_context(|| format!("Gagal memuat model InsightFace SCRFD ONNX: {model_path}"))?;
-
         let full_input_size = std::env::var("SCRFD_INPUT_SIZE")
             .ok()
             .and_then(|v| v.parse::<u32>().ok())
@@ -101,15 +105,15 @@ impl ScrfdDetector {
             .map(|v| v.trim() != "0" && !v.trim().eq_ignore_ascii_case("false"))
             .unwrap_or(true);
 
-        let (ov_req, backend_name) = if use_ov {
+        let (ov_req, session, backend_name) = if use_ov {
             match try_load_openvino_scrfd(model_path, intra_threads) {
                 Ok(req) => {
                     tracing::info!(
-                        "SCRFD OpenVINO CPU runtime aktif (full={}, roi={}, fallback=ONNXRuntime)",
+                        "SCRFD OpenVINO CPU runtime aktif (full={}, roi={}, lazy_fallback=ONNXRuntime)",
                         full_input_size,
                         roi_input_size
                     );
-                    (Some(req), "openvino_cpu")
+                    (Some(req), None, "openvino_cpu")
                 }
                 Err(e) => {
                     tracing::info!(
@@ -117,15 +121,19 @@ impl ScrfdDetector {
                         full_input_size,
                         roi_input_size
                     );
-                    (None, "onnxruntime_cpu")
+                    let sess = build_ort_scrfd_session(model_path, intra_threads)?;
+                    (None, Some(sess), "onnxruntime_cpu")
                 }
             }
         } else {
-            (None, "onnxruntime_cpu")
+            let sess = build_ort_scrfd_session(model_path, intra_threads)?;
+            (None, Some(sess), "onnxruntime_cpu")
         };
 
         Ok(Self {
             session,
+            model_path: model_path.to_string(),
+            intra_threads: intra_threads.max(1),
             ov_req,
             backend_name,
             full_input_size,
@@ -261,8 +269,15 @@ impl ScrfdDetector {
             }
         }
 
+        if self.session.is_none() {
+            self.session = Some(build_ort_scrfd_session(&self.model_path, self.intra_threads)?);
+        }
+        let session = self
+            .session
+            .as_mut()
+            .ok_or_else(|| anyhow!("ONNXRuntime SCRFD fallback session tidak tersedia"))?;
         let tensor = OrtTensor::from_array(input.clone())?;
-        let outputs = self.session.run(ort::inputs![tensor])?;
+        let outputs = session.run(ort::inputs![tensor])?;
         if outputs.len() < 6 {
             return Err(anyhow!(
                 "Output tensor SCRFD tidak lengkap (didapat {} tensor)",

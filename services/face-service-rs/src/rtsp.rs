@@ -186,7 +186,7 @@ pub fn next_ffmpeg_timeout_flag(current_flag: &str, stderr_txt: &str) -> Option<
     }
 }
 
-fn resolve_ffmpeg_bin() -> String {
+pub fn resolve_ffmpeg_bin() -> String {
     if let Ok(bin) = std::env::var("FFMPEG_BIN") {
         let t = bin.trim();
         if !t.is_empty() && std::path::Path::new(t).exists() {
@@ -437,6 +437,8 @@ pub async fn run_ffmpeg_rtsp_session(
     rtsp_url: &str,
     fps: u32,
     capture_max_width: u32,
+    hwaccel: Option<&str>,
+    hwaccel_device: Option<&str>,
     stop_rx: &mut tokio::sync::watch::Receiver<bool>,
     frame_tx: tokio::sync::mpsc::Sender<Arc<RgbImage>>,
 ) -> RetinaOutcome {
@@ -454,59 +456,81 @@ pub async fn run_ffmpeg_rtsp_session(
     };
 
     let mut timeout_flag = "-stimeout".to_string();
+    let mut use_hwaccel = hwaccel.map(|s| s.to_string());
 
-    for _attempt in 0..3 {
+    for _attempt in 0..4 {
         if *stop_rx.borrow() {
             return RetinaOutcome::Stopped;
         }
 
+        let mut args: Vec<String> = vec![
+            "-hide_banner".into(),
+            "-loglevel".into(),
+            "warning".into(),
+            "-threads".into(),
+            "2".into(),
+            "-filter_threads".into(),
+            "2".into(),
+        ];
+        if let Some(ref acc) = use_hwaccel {
+            args.push("-hwaccel".into());
+            args.push(acc.clone());
+            if acc == "vaapi" {
+                if let Some(dev) = hwaccel_device {
+                    args.push("-hwaccel_device".into());
+                    args.push(dev.to_string());
+                }
+            }
+        }
+        args.extend([
+            "-rtsp_transport".into(),
+            "tcp".into(),
+            timeout_flag.clone(),
+            "10000000".into(),
+            "-fflags".into(),
+            "nobuffer".into(),
+            "-flags".into(),
+            "low_delay".into(),
+            "-i".into(),
+            rtsp_url.to_string(),
+            "-an".into(),
+            "-sn".into(),
+            "-dn".into(),
+            "-vf".into(),
+            vf_arg.clone(),
+            "-q:v".into(),
+            "4".into(),
+            "-f".into(),
+            "image2pipe".into(),
+            "-vcodec".into(),
+            "mjpeg".into(),
+            "pipe:1".into(),
+        ]);
+
         let mut cmd = Command::new(&ffmpeg_bin);
-        cmd.args([
-            "-hide_banner",
-            "-loglevel",
-            "warning",
-            "-threads",
-            "2",
-            "-filter_threads",
-            "2",
-            "-rtsp_transport",
-            "tcp",
-            &timeout_flag,
-            "10000000",
-            "-fflags",
-            "nobuffer",
-            "-flags",
-            "low_delay",
-            "-i",
-            rtsp_url,
-            "-an",
-            "-sn",
-            "-dn",
-            "-vf",
-            &vf_arg,
-            "-q:v",
-            "4",
-            "-f",
-            "image2pipe",
-            "-vcodec",
-            "mjpeg",
-            "pipe:1",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        cmd.args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
+                if use_hwaccel.is_some() {
+                    use_hwaccel = None;
+                    continue;
+                }
                 return RetinaOutcome::Reconnect(format!(
                     "Gagal menjalankan FFmpeg ({ffmpeg_bin}): {e}"
                 ));
             }
         };
 
-        tracing::info!("Camera #{cam_id}: terhubung via FFmpeg RTSP fallback (flag={timeout_flag}, fps={fps_clamped})");
+        tracing::info!(
+            "Camera #{cam_id}: terhubung via FFmpeg RTSP fallback (flag={timeout_flag}, fps={fps_clamped}, hwaccel={})",
+            use_hwaccel.as_deref().unwrap_or("cpu")
+        );
 
         let Some(mut stdout) = child.stdout.take() else {
             let _ = child.kill().await;
@@ -591,6 +615,13 @@ pub async fn run_ffmpeg_rtsp_session(
         if !got_any_frame {
             if let Some(next_flag) = next_ffmpeg_timeout_flag(&timeout_flag, &stderr_tail) {
                 timeout_flag = next_flag.to_string();
+                continue;
+            }
+            if let Some(failed_hw) = use_hwaccel.take() {
+                tracing::warn!(
+                    "Camera #{cam_id}: FFmpeg GPU hwaccel '{failed_hw}' gagal sebelum menerima frame ({}); fallback otomatis ke decode CPU",
+                    stderr_tail.lines().last().unwrap_or("unknown").trim()
+                );
                 continue;
             }
         }

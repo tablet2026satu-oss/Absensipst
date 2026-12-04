@@ -217,7 +217,7 @@ impl DbPool {
             let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             let tx = conn.transaction()?;
             let settings = load_settings_tx(&tx)?;
-            let global_min = settings["min_face_size"].as_f64().unwrap_or(320.0);
+            let global_min = settings["min_face_size"].as_f64().unwrap_or(95.0);
             let norm_min = min_face_size.map(|v| normalize_min_face_size(v as f64));
             let norm_max = max_face_size
                 .map(|v| normalize_max_face_size(v as f64, norm_min.unwrap_or(global_min as i64)));
@@ -1562,7 +1562,7 @@ impl DbPool {
             "IDLE"
         };
         let capture_max_width =
-            normalize_capture_max_width(settings["capture_max_width"].as_f64().unwrap_or(1920.0));
+            normalize_capture_max_width(settings["capture_max_width"].as_f64().unwrap_or(0.0));
         let capture_jpeg_quality =
             normalize_capture_jpeg_quality(settings["capture_jpeg_quality"].as_f64().unwrap_or(92.0));
 
