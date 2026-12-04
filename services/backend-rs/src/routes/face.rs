@@ -405,6 +405,11 @@ async fn update_camera(
     let min_face_patch = parse_nullable_i64_patch(&body, "min_face_size");
     let max_face_patch = parse_nullable_i64_patch(&body, "max_face_size");
     let cap_width_patch = parse_nullable_i64_patch(&body, "capture_max_width");
+    let is_calibration_save = resolusi_patch.is_some()
+        || min_face_patch.is_some()
+        || max_face_patch.is_some()
+        || cap_width_patch.is_some()
+        || fps_patch.is_some();
 
     match state.db.update_camera(
         id,
@@ -419,11 +424,6 @@ async fn update_camera(
         cap_width_patch,
     ) {
         Ok(cam) => {
-            let is_calibration_save = resolusi_patch.is_some()
-                || min_face_patch.is_some()
-                || max_face_patch.is_some()
-                || cap_width_patch.is_some()
-                || fps_patch.is_some();
             if is_calibration_save {
                 let _ = cancel_all_active_previews();
             }
