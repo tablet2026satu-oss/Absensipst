@@ -303,7 +303,7 @@ export const FaceRejectionLogsView: React.FC<FaceRejectionLogsViewProps> = ({
               </h2>
             </div>
             <p className="text-xs text-slate-600 mt-1 max-w-3xl">
-              Hanya mencatat kejadian ketika gambar/wajah <strong>ditolak</strong> pada tahap Deteksi, Snapshot Gate, Pencocokan 1:N, atau Voting — lengkap dengan perbandingan nilai terukur terhadap ambang batas serta rasio penyebab penolakan sebagai acuan kalibrasi.
+              Hanya mencatat kejadian ketika gambar/wajah <strong>ditolak</strong> pada tahap Deteksi, Snapshot Gate, Pencocokan 1:N, atau Voting — lengkap dengan perbandingan nilai terukur terhadap ambang batas serta mengikuti kuota total log 1 GB mode <strong>Timpah Log Baru</strong> (otomatis menimpah log terlama saat penuh).
             </p>
           </div>
 

@@ -14,7 +14,11 @@ export const STORAGE_EMERGENCY_TRIM_BYTES = 18 * 1024 * 1024 * 1024; // 18.0 GB 
 export const SNAPSHOTS_MAX_BYTES = 12 * 1024 * 1024 * 1024; // 12 GB max snapshots
 export const TTS_CACHE_MAX_BYTES = 120 * 1024 * 1024; // 120 MB
 export const BACKUPS_MAX_BYTES = 400 * 1024 * 1024; // 400 MB
-export const LOGS_MAX_BYTES = 5 * 1024 * 1024; // 5 MB across .log files
+export const LOG_QUOTA_DEFAULT_MB = 1024; // 1 GB
+export const LOG_QUOTA_MIN_MB = 128;
+export const LOG_QUOTA_MAX_MB = 10240;
+export const LOG_OVERWRITE_TARGET_RATIO = 0.85;
+export const LOGS_MAX_BYTES = LOG_QUOTA_DEFAULT_MB * 1024 * 1024; // 1 GB across files + DB logs
 export const SQLITE_WAL_MAX_BYTES = 8 * 1024 * 1024; // 8 MB WAL limit
 
 export const ATTENDANCE_SNAPSHOT_RETENTION_DAYS = 3;
@@ -384,3 +388,125 @@ export function computeStorageBudgetStatus(breakdown: StorageBreakdown): {
     needsEmergencyTrim: snapshotsPaused90,
   };
 }
+
+export function normalizeLogMaxMb(raw: unknown): number {
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num <= 0) return LOG_QUOTA_DEFAULT_MB;
+  return Math.max(LOG_QUOTA_MIN_MB, Math.min(LOG_QUOTA_MAX_MB, Math.round(num)));
+}
+
+export function computeLogBudgetStatus(
+  breakdown: StorageBreakdown,
+  settings?: { log_max_mb?: number; log_overwrite_on_full?: boolean }
+): {
+  logTotalBytes: number;
+  logFileBytes: number;
+  logDbBytes: number;
+  logLimitBytes: number;
+  targetBytes: number;
+  usedPct: number;
+  overwriteEnabled: boolean;
+  pausedFull: boolean;
+  level: 'NORMAL' | 'WARNING' | 'CRITICAL';
+} {
+  const logFileBytes = Math.max(0, breakdown.logs_bytes ?? 0);
+  const logDbBytes = Math.max(0, breakdown.db_logs_bytes ?? 0);
+  const logTotalBytes = Math.max(0, breakdown.log_total_bytes ?? logFileBytes + logDbBytes);
+  const fallbackLimit = normalizeLogMaxMb(settings?.log_max_mb) * 1024 * 1024;
+  const logLimitBytes =
+    breakdown.log_limit_bytes && breakdown.log_limit_bytes > 0 ? breakdown.log_limit_bytes : fallbackLimit;
+  const targetBytes = Math.round(logLimitBytes * LOG_OVERWRITE_TARGET_RATIO);
+  const usedPct = Math.min(100, Math.round((logTotalBytes / logLimitBytes) * 1000) / 10);
+  const overwriteEnabled =
+    breakdown.log_overwrite_on_full ?? (settings?.log_overwrite_on_full !== false);
+  const pausedFull = Boolean(breakdown.log_paused_full) || (!overwriteEnabled && logTotalBytes >= logLimitBytes);
+  const level =
+    logTotalBytes >= logLimitBytes * 0.95 ? 'CRITICAL' : logTotalBytes >= logLimitBytes * 0.8 ? 'WARNING' : 'NORMAL';
+
+  return {
+    logTotalBytes,
+    logFileBytes,
+    logDbBytes,
+    logLimitBytes,
+    targetBytes,
+    usedPct,
+    overwriteEnabled,
+    pausedFull,
+    level,
+  };
+}
+
+export interface LogSegmentEntry {
+  path: string;
+  size: number;
+  mtimeMs: number;
+  isActive: boolean;
+}
+
+export function selectLogFilesToOverwrite(params: {
+  entries: LogSegmentEntry[];
+  totalLogBytes: number;
+  limitBytes: number;
+  targetBytes?: number;
+  overwriteEnabled: boolean;
+}): {
+  deletePaths: string[];
+  truncateTargets: Array<{ path: string; targetSize: number }>;
+  reclaimedBytes: number;
+  skippedOverwriteDisabled: boolean;
+} {
+  const { entries, totalLogBytes, limitBytes, overwriteEnabled } = params;
+  const targetBytes =
+    params.targetBytes && params.targetBytes > 0
+      ? Math.min(limitBytes, params.targetBytes)
+      : Math.round(limitBytes * LOG_OVERWRITE_TARGET_RATIO);
+
+  if (totalLogBytes <= limitBytes) {
+    return { deletePaths: [], truncateTargets: [], reclaimedBytes: 0, skippedOverwriteDisabled: false };
+  }
+  if (!overwriteEnabled) {
+    return { deletePaths: [], truncateTargets: [], reclaimedBytes: 0, skippedOverwriteDisabled: true };
+  }
+
+  let currentTotal = totalLogBytes;
+  let reclaimedBytes = 0;
+  const deletePaths: string[] = [];
+  const truncateTargets: Array<{ path: string; targetSize: number }> = [];
+
+  const archivedOldest = entries
+    .filter((e) => !e.isActive)
+    .sort((a, b) => a.mtimeMs - b.mtimeMs || a.path.localeCompare(b.path));
+
+  for (const seg of archivedOldest) {
+    if (currentTotal <= targetBytes) break;
+    deletePaths.push(seg.path);
+    currentTotal = Math.max(0, currentTotal - seg.size);
+    reclaimedBytes += seg.size;
+  }
+
+  if (currentTotal > targetBytes) {
+    const activeOldest = entries
+      .filter((e) => e.isActive)
+      .sort((a, b) => a.mtimeMs - b.mtimeMs || a.path.localeCompare(b.path));
+    for (const seg of activeOldest) {
+      if (currentTotal <= targetBytes) break;
+      const excess = currentTotal - targetBytes;
+      const minKeep = Math.min(seg.size, 64 * 1024);
+      const nextSize = Math.max(minKeep, seg.size - excess);
+      if (nextSize < seg.size) {
+        truncateTargets.push({ path: seg.path, targetSize: nextSize });
+        const freed = seg.size - nextSize;
+        currentTotal -= freed;
+        reclaimedBytes += freed;
+      }
+    }
+  }
+
+  return {
+    deletePaths,
+    truncateTargets,
+    reclaimedBytes,
+    skippedOverwriteDisabled: false,
+  };
+}
+

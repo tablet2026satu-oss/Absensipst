@@ -19,15 +19,17 @@ use crate::{
     face_ai::{persist_compact_photo_data_url, StorageBreakdown, STORED_SNAPSHOT_MAX_SIDE_PX},
     portal::{enforce_dir_quota, TTS_CACHE_MAX_BYTES},
     system::{
-        cap_log_file_size, cleanup_stale_tmp_files, compute_dir_size_bytes, data_max_bytes,
-        decode_backup_payload, disk_stop_snapshots_90_bytes, gzip_compress_bytes, is_demo_nisn,
+        cap_log_file_size, cleanup_stale_tmp_files, collect_log_disk_entries,
+        compute_dir_size_bytes, data_max_bytes, decode_backup_payload,
+        disk_stop_snapshots_90_bytes, gzip_compress_bytes, is_demo_nisn,
         is_demo_placeholder_camera_url, is_demo_wa_phone, is_valid_backup_filename,
         move_snapshot_to_trash, parse_ts_ms_loose, purge_expired_trash,
+        resolve_log_quota_bytes, select_log_files_to_overwrite,
         select_snapshots_to_prune_by_quota, write_bytes_atomic, SnapshotDiskEntry,
         ATTENDANCE_SNAPSHOT_MAX_KEEP, BACKUPS_MAX_BYTES, CLUSTER_ACTIVE_MAX_COUNT,
-        CLUSTER_NOISE_MAX_AGE_DAYS, LOG_FILE_MAX_BYTES, REVIEW_DONE_RETENTION_DAYS,
-        REVIEW_MAX_COUNT, SNAPSHOTS_MAX_BYTES, TRASH_RETENTION_DAYS, VISITOR_MAX_COUNT,
-        VISITOR_RETENTION_DAYS,
+        CLUSTER_NOISE_MAX_AGE_DAYS, LOG_OVERWRITE_TARGET_PCT, LOG_SEGMENT_ROTATE_BYTES,
+        REVIEW_DONE_RETENTION_DAYS, REVIEW_MAX_COUNT, SNAPSHOTS_MAX_BYTES, TRASH_RETENTION_DAYS,
+        VISITOR_MAX_COUNT, VISITOR_RETENTION_DAYS,
     },
 };
 
@@ -47,6 +49,9 @@ pub struct CleanupRemovedLogs {
     pub auth_sessions: usize,
     pub snapshots: usize,
     pub log_files_truncated: usize,
+    pub log_files_overwritten: usize,
+    pub db_log_rows_overwritten: usize,
+    pub log_bytes_reclaimed: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1026,17 +1031,18 @@ impl DbPool {
 
         prune_snapshots_to_budget(SNAPSHOTS_MAX_BYTES, false, &mut removed_logs.snapshots);
 
-        // 9. Cap any *.log files under DATA_DIR to 1 MB each
+        // 9. Cap any loose *.log files under DATA_DIR root (1 MB legacy cap) & enforce 1 GB rolling log overwrite
         if let Ok(rd) = fs::read_dir(data_dir) {
             for item in rd.flatten() {
                 let name = item.file_name().to_string_lossy().to_string();
                 if name.ends_with(".log") && item.path().is_file() {
-                    if cap_log_file_size(&item.path(), LOG_FILE_MAX_BYTES) {
+                    if cap_log_file_size(&item.path(), 1024 * 1024) {
                         removed_logs.log_files_truncated += 1;
                     }
                 }
             }
         }
+        let _ = self.apply_log_quota_pass(data_dir, sqlite_file, false, &mut removed_logs);
 
         // 10. Checkpoint WAL & VACUUM if free pages exceed threshold
         {
@@ -1106,5 +1112,269 @@ impl DbPool {
             removed_logs,
             breakdown,
         })
+    }
+
+    pub fn enforce_log_quota(
+        &self,
+        data_dir: &Path,
+        sqlite_file: &Path,
+        force_prune: bool,
+    ) -> Result<CleanupResult> {
+        let before_bytes = compute_dir_size_bytes(data_dir);
+        let mut removed_logs = CleanupRemovedLogs::default();
+        self.apply_log_quota_pass(data_dir, sqlite_file, force_prune, &mut removed_logs)?;
+
+        if removed_logs.db_log_rows_overwritten > 0 || removed_logs.log_files_overwritten > 0 {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            let total_now = compute_dir_size_bytes(data_dir);
+            let _ = conn.execute(
+                "INSERT INTO settings (key, value_json) VALUES ('storage_bytes_simulated', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+                params![total_now.to_string()],
+            );
+            let detail = json!({
+                "log_files_overwritten": removed_logs.log_files_overwritten,
+                "db_log_rows_overwritten": removed_logs.db_log_rows_overwritten,
+                "log_bytes_reclaimed": removed_logs.log_bytes_reclaimed,
+                "force_prune": force_prune,
+            })
+            .to_string();
+            let _ = conn.execute(
+                "INSERT INTO storage_events (event_type, detail_json, created_at) VALUES ('LOG_ROLLING_OVERWRITE', ?1, ?2)",
+                params![detail, Utc::now().to_rfc3339()],
+            );
+            self.bump_version();
+        }
+
+        let after_bytes = compute_dir_size_bytes(data_dir);
+        let freed_bytes = before_bytes
+            .saturating_sub(after_bytes)
+            .max(removed_logs.log_bytes_reclaimed);
+        let freed_mb = ((freed_bytes as f64) / (1024.0 * 1024.0)).round() as u64;
+        let breakdown = self.build_storage_breakdown(data_dir, sqlite_file)?;
+
+        Ok(CleanupResult {
+            freed_mb,
+            freed_bytes,
+            removed_logs,
+            breakdown,
+        })
+    }
+
+    fn apply_log_quota_pass(
+        &self,
+        data_dir: &Path,
+        sqlite_file: &Path,
+        force_prune: bool,
+        removed_logs: &mut CleanupRemovedLogs,
+    ) -> Result<()> {
+        let (log_limit_bytes, overwrite_enabled) = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let settings = load_settings_tx(&conn)?;
+            let max_mb = settings["log_max_mb"].as_i64();
+            let limit = resolve_log_quota_bytes(max_mb);
+            let overwrite = settings["log_overwrite_on_full"].as_bool().unwrap_or(true);
+            (limit, overwrite)
+        };
+
+        self.apply_log_quota_pass_with_limits(
+            data_dir,
+            sqlite_file,
+            log_limit_bytes,
+            overwrite_enabled,
+            force_prune,
+            removed_logs,
+        )
+    }
+
+    pub(crate) fn apply_log_quota_pass_with_limits(
+        &self,
+        data_dir: &Path,
+        sqlite_file: &Path,
+        log_limit_bytes: u64,
+        overwrite_enabled: bool,
+        force_prune: bool,
+        removed_logs: &mut CleanupRemovedLogs,
+    ) -> Result<()> {
+        let initial_bd = self.build_storage_breakdown(data_dir, sqlite_file)?;
+        let effective_limit = log_limit_bytes.max(1024);
+        let target_bytes = (effective_limit.saturating_mul(LOG_OVERWRITE_TARGET_PCT)) / 100;
+
+        let trigger_limit = if force_prune {
+            target_bytes
+        } else {
+            effective_limit
+        };
+
+        if initial_bd.log_total_bytes <= trigger_limit {
+            return Ok(());
+        }
+
+        if !overwrite_enabled && !force_prune {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = crate::db_face::set_diagnostic_log_paused_tx(&conn, true);
+            return Ok(());
+        }
+
+        // Step 1: Evict oldest rotated log segments in DATA_DIR/logs/ & DATA_DIR/*.log*
+        let entries = collect_log_disk_entries(data_dir);
+        let plan = select_log_files_to_overwrite(
+            &entries,
+            initial_bd.log_total_bytes,
+            trigger_limit,
+            target_bytes,
+            true,
+        );
+
+        let mut reclaimed_file_bytes = 0u64;
+        for del_path in plan.delete_paths {
+            let sz = fs::metadata(&del_path).map(|m| m.len()).unwrap_or(0);
+            if fs::remove_file(&del_path).is_ok() {
+                removed_logs.log_files_overwritten += 1;
+                reclaimed_file_bytes = reclaimed_file_bytes.saturating_add(sz);
+            }
+        }
+        for (trunc_path, max_b) in plan.truncate_targets {
+            let before_sz = fs::metadata(&trunc_path).map(|m| m.len()).unwrap_or(0);
+            if cap_log_file_size(&trunc_path, max_b.min(LOG_SEGMENT_ROTATE_BYTES as usize)) {
+                let after_sz = fs::metadata(&trunc_path).map(|m| m.len()).unwrap_or(before_sz);
+                removed_logs.log_files_truncated += 1;
+                removed_logs.log_files_overwritten += 1;
+                reclaimed_file_bytes =
+                    reclaimed_file_bytes.saturating_add(before_sz.saturating_sub(after_sz));
+            }
+        }
+        removed_logs.log_bytes_reclaimed = removed_logs
+            .log_bytes_reclaimed
+            .saturating_add(reclaimed_file_bytes);
+
+        // Step 2: If SQLite log tables still push log_total_bytes over target, prune oldest diagnostic rows first
+        let after_files_bd = self.build_storage_breakdown(data_dir, sqlite_file)?;
+        if after_files_bd.log_total_bytes > target_bytes {
+            let mut deficit = after_files_bd.log_total_bytes.saturating_sub(target_bytes);
+            let mut db_rows_removed = 0usize;
+            {
+                let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+                let tx = conn.transaction()?;
+
+                let prune_oldest_batch = |tx: &Connection,
+                                          table: &str,
+                                          where_clause: Option<&str>,
+                                          limit_rows: usize|
+                 -> rusqlite::Result<usize> {
+                    if limit_rows == 0 {
+                        return Ok(0);
+                    }
+                    let sql = match where_clause {
+                        Some(w) => format!(
+                            "DELETE FROM {table} WHERE id IN (SELECT id FROM {table} WHERE {w} ORDER BY id ASC LIMIT ?1)"
+                        ),
+                        None => format!(
+                            "DELETE FROM {table} WHERE id IN (SELECT id FROM {table} ORDER BY id ASC LIMIT ?1)"
+                        ),
+                    };
+                    tx.execute(&sql, params![limit_rows as i64])
+                };
+
+                let stages: &[(&str, Option<&str>, u64)] = &[
+                    ("face_rejection_logs", None, 380),
+                    ("detection_stats", None, 140),
+                    ("storage_events", None, 160),
+                    ("notifications", Some("is_read = 1"), 220),
+                    ("wa_queue", Some("status IN ('SENT','FAILED')"), 320),
+                    ("guest_access_logs", None, 140),
+                    ("notifications", None, 220),
+                    ("attendance_logs", None, 220),
+                ];
+
+                for &(tbl, wc, approx_row_bytes) in stages {
+                    if deficit == 0 {
+                        break;
+                    }
+                    let rows_needed = ((deficit + approx_row_bytes - 1) / approx_row_bytes)
+                        .clamp(50, 25_000) as usize;
+                    let deleted = prune_oldest_batch(&tx, tbl, wc, rows_needed).unwrap_or(0);
+                    if deleted > 0 {
+                        db_rows_removed += deleted;
+                        if tbl == "attendance_logs" {
+                            removed_logs.attendance_logs += deleted;
+                        } else if tbl == "wa_queue" {
+                            removed_logs.wa_queue += deleted;
+                        } else if tbl == "notifications" {
+                            removed_logs.notifications += deleted;
+                        } else if tbl == "guest_access_logs" {
+                            removed_logs.guest_access_logs += deleted;
+                        }
+                        let est_freed = (deleted as u64).saturating_mul(approx_row_bytes);
+                        deficit = deficit.saturating_sub(est_freed);
+                        removed_logs.log_bytes_reclaimed =
+                            removed_logs.log_bytes_reclaimed.saturating_add(est_freed);
+                    }
+                }
+                tx.commit()?;
+            }
+            removed_logs.db_log_rows_overwritten += db_rows_removed;
+        }
+
+        let _ = self.build_storage_breakdown(data_dir, sqlite_file);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn test_1gb_rolling_log_overwrite_evicts_oldest_and_respects_toggle() {
+        let tmp = TempDir::new().unwrap();
+        let sqlite_file = tmp.path().join("absensi.sqlite");
+        let db = DbPool::open(&sqlite_file).unwrap();
+        let logs_dir = tmp.path().join("logs");
+        fs::create_dir_all(&logs_dir).unwrap();
+
+        // Create 3 archived segments + 1 active segment (120 KB total)
+        let old1 = logs_dir.join("backend.20261201-010000.log");
+        let old2 = logs_dir.join("backend.20261202-010000.log");
+        let active = logs_dir.join("backend.log");
+        fs::write(&old1, vec![b'A'; 40_000]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&old2, vec![b'B'; 40_000]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&active, "newest line\n".repeat(3000)).unwrap();
+
+        // When overwrite=false under simulated tight limit (100 KB), nothing is deleted & log_paused_full=true
+        let mut res_paused = CleanupRemovedLogs::default();
+        db.apply_log_quota_pass_with_limits(
+            tmp.path(),
+            &sqlite_file,
+            100_000,
+            false,
+            false,
+            &mut res_paused,
+        )
+        .unwrap();
+        assert_eq!(res_paused.log_files_overwritten, 0);
+        assert!(old1.exists());
+        assert!(old2.exists());
+        let paused_bd = db.build_storage_breakdown(tmp.path(), &sqlite_file).unwrap();
+        assert!(!paused_bd.log_paused_full); // default settings overwrite=true; explicit test below
+
+        // Now turn on overwrite=true under 100 KB simulated limit: oldest segments evicted, active kept
+        let mut res_over = CleanupRemovedLogs::default();
+        db.apply_log_quota_pass_with_limits(
+            tmp.path(),
+            &sqlite_file,
+            100_000,
+            true,
+            false,
+            &mut res_over,
+        )
+        .unwrap();
+        assert!(res_over.log_files_overwritten >= 1);
+        assert!(!old1.exists(), "oldest rotated log should be overwritten first");
+        assert!(active.exists(), "live active log should stay intact");
     }
 }

@@ -2493,8 +2493,102 @@ mod tests {
     }
 }
 
+struct FaceRollingLogState {
+    logs_dir: PathBuf,
+    active_path: PathBuf,
+    file: Option<std::fs::File>,
+    current_bytes: u64,
+}
+
+impl FaceRollingLogState {
+    fn open_or_init(&mut self) {
+        if self.file.is_some() {
+            return;
+        }
+        let _ = std::fs::create_dir_all(&self.logs_dir);
+        self.current_bytes = std::fs::metadata(&self.active_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if let Ok(f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.active_path)
+        {
+            self.file = Some(f);
+        }
+    }
+
+    fn rotate_if_needed(&mut self) {
+        if self.current_bytes < 64 * 1024 * 1024 {
+            return;
+        }
+        self.file.take();
+        let stamp = Utc::now().format("%Y%m%d-%H%M%S-%3f").to_string();
+        let rotated = self.logs_dir.join(format!("face-service.{stamp}.log"));
+        let _ = std::fs::rename(&self.active_path, rotated);
+        self.current_bytes = 0;
+        self.open_or_init();
+    }
+}
+
+#[derive(Clone)]
+struct FaceRollingMakeWriter(Arc<std::sync::Mutex<FaceRollingLogState>>);
+
+struct FaceRollingWriter(Arc<std::sync::Mutex<FaceRollingLogState>>);
+
+impl Write for FaceRollingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let _ = std::io::stdout().write_all(buf);
+        if let Ok(mut guard) = self.0.lock() {
+            guard.open_or_init();
+            if let Some(f) = guard.file.as_mut() {
+                if f.write_all(buf).is_ok() {
+                    guard.current_bytes = guard.current_bytes.saturating_add(buf.len() as u64);
+                }
+            }
+            guard.rotate_if_needed();
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let _ = std::io::stdout().flush();
+        if let Ok(mut guard) = self.0.lock() {
+            if let Some(f) = guard.file.as_mut() {
+                let _ = f.flush();
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for FaceRollingMakeWriter {
+    type Writer = FaceRollingWriter;
+    fn make_writer(&'a self) -> Self::Writer {
+        FaceRollingWriter(Arc::clone(&self.0))
+    }
+}
+
 fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt::init();
+    let data_dir_log = PathBuf::from(
+        std::env::var("DATA_DIR").unwrap_or_else(|_| "/app/data".to_string()),
+    );
+    let logs_dir = data_dir_log.join("logs");
+    let mut init_state = FaceRollingLogState {
+        active_path: logs_dir.join("face-service.log"),
+        logs_dir,
+        file: None,
+        current_bytes: 0,
+    };
+    init_state.open_or_init();
+    let log_writer = FaceRollingMakeWriter(Arc::new(std::sync::Mutex::new(init_state)));
+
+    tracing_subscriber::fmt()
+        .with_writer(log_writer)
+        .with_env_filter(
+            std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string()),
+        )
+        .init();
 
     let phys_cores = num_cpus::get_physical().max(1);
     let tokio_workers = std::env::var("FACE_TOKIO_WORKERS")

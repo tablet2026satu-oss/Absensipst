@@ -643,6 +643,9 @@ impl DbPool {
         passed_embedding: i64,
     ) -> anyhow::Result<()> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        if is_diagnostic_log_paused_tx(&conn) {
+            return Ok(());
+        }
         conn.execute(
             "INSERT INTO detection_stats (
                 camera_id, window_start, window_end, total_raw,
@@ -1513,21 +1516,41 @@ impl DbPool {
         data_dir: &Path,
         sqlite_file: &Path,
     ) -> anyhow::Result<StorageBreakdown> {
-        let rows = {
+        let (rows, db_logs_bytes, log_limit_bytes, log_overwrite_on_full) = {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
             let count = |tbl: &str| -> i64 {
                 conn.query_row(&format!("SELECT COUNT(*) FROM {tbl}"), [], |r| r.get(0))
                     .unwrap_or(0)
             };
-            StorageRowCounts {
+            let rows = StorageRowCounts {
                 attendance_logs: count("attendance_logs"),
                 wa_queue: count("wa_queue"),
                 notifications: count("notifications"),
                 guest_access_logs: count("guest_access_logs"),
                 auth_sessions: count("auth_sessions"),
-            }
+                face_rejection_logs: count("face_rejection_logs"),
+                detection_stats: count("detection_stats"),
+            };
+            let db_logs_bytes = compute_sqlite_logs_bytes_tx(&conn, &rows);
+            let settings = load_settings_tx(&conn).unwrap_or_else(|_| json!({}));
+            let log_max_mb = settings["log_max_mb"].as_i64();
+            let log_limit_bytes = crate::system::resolve_log_quota_bytes(log_max_mb);
+            let log_overwrite_on_full = settings["log_overwrite_on_full"].as_bool().unwrap_or(true);
+            (rows, db_logs_bytes, log_limit_bytes, log_overwrite_on_full)
         };
-        Ok(compute_storage_files_breakdown(data_dir, sqlite_file, rows))
+        let breakdown = compute_storage_files_breakdown(
+            data_dir,
+            sqlite_file,
+            rows,
+            db_logs_bytes,
+            log_limit_bytes,
+            log_overwrite_on_full,
+        );
+        {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = set_diagnostic_log_paused_tx(&conn, breakdown.log_paused_full);
+        }
+        Ok(breakdown)
     }
 
     pub fn get_worker_status_json(
@@ -1711,6 +1734,9 @@ impl DbPool {
         }
         let inserted = {
             let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            if is_diagnostic_log_paused_tx(&conn) {
+                return Ok(0);
+            }
             let tx = conn.transaction()?;
             let n = insert_face_rejection_logs_tx(&tx, entries, fallback_now)?;
             tx.commit()?;
@@ -1962,6 +1988,58 @@ fn normalize_rejection_operator(op: &str) -> &'static str {
         "!=" => "!=",
         _ => "<",
     }
+}
+
+pub(crate) fn is_diagnostic_log_paused_tx(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT value_json FROM app_state WHERE key = 'log_paused_full'",
+        [],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_some_and(|v| v == "true")
+}
+
+pub(crate) fn set_diagnostic_log_paused_tx(conn: &Connection, paused: bool) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO app_state (key, value_json, updated_at) VALUES ('log_paused_full', ?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+        params![if paused { "true" } else { "false" }, Utc::now().to_rfc3339()],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn compute_sqlite_logs_bytes_tx(conn: &Connection, rows: &StorageRowCounts) -> u64 {
+    if let Ok(pg_bytes) = conn.query_row(
+        "SELECT COALESCE(SUM(pgsize), 0) FROM dbstat
+         WHERE name IN (
+            'attendance_logs','face_rejection_logs','detection_stats',
+            'wa_queue','notifications','guest_access_logs','storage_events','auth_sessions'
+         )",
+        [],
+        |r| r.get::<_, i64>(0),
+    ) {
+        if pg_bytes > 0 {
+            return pg_bytes as u64;
+        }
+    }
+
+    let est_att = (rows.attendance_logs.max(0) as u64).saturating_mul(220);
+    let est_rej = (rows.face_rejection_logs.max(0) as u64).saturating_mul(380);
+    let est_det = (rows.detection_stats.max(0) as u64).saturating_mul(140);
+    let est_wa = (rows.wa_queue.max(0) as u64).saturating_mul(320);
+    let est_notif = (rows.notifications.max(0) as u64).saturating_mul(220);
+    let est_guest = (rows.guest_access_logs.max(0) as u64).saturating_mul(140);
+    let est_sess = (rows.auth_sessions.max(0) as u64).saturating_mul(140);
+    est_att
+        .saturating_add(est_rej)
+        .saturating_add(est_det)
+        .saturating_add(est_wa)
+        .saturating_add(est_notif)
+        .saturating_add(est_guest)
+        .saturating_add(est_sess)
 }
 
 pub(crate) fn insert_face_rejection_logs_tx(

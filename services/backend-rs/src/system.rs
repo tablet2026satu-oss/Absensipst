@@ -1,8 +1,10 @@
 use std::{
     collections::HashSet,
     fs,
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::UNIX_EPOCH,
 };
 
 use base64::{engine::general_purpose::STANDARD as BASE64_STD, Engine as _};
@@ -26,8 +28,27 @@ pub const REVIEW_DONE_RETENTION_DAYS: i64 = 60;
 pub const REVIEW_MAX_COUNT: usize = 500;
 pub const VISITOR_RETENTION_DAYS: i64 = 365;
 pub const VISITOR_MAX_COUNT: usize = 2000;
-pub const LOG_FILE_MAX_BYTES: usize = 1024 * 1024;
+pub const LOG_FILE_MAX_BYTES: usize = 64 * 1024 * 1024; // 64 MB per active log segment
+pub const DEFAULT_LOG_MAX_MB: u64 = 1024; // 1024 MB = 1 GB total data log quota
+pub const LOG_SEGMENT_ROTATE_BYTES: u64 = 64 * 1024 * 1024; // 64 MB per rotated log file
+pub const LOG_OVERWRITE_TARGET_PCT: u64 = 85; // Pangkas ke 85% (~870 MB) saat >= 1 GB agar tidak thrashing
 pub const MAX_DECOMPRESSED_BACKUP_BYTES: usize = 256 * 1024 * 1024;
+
+pub fn resolve_log_quota_bytes(settings_log_max_mb: Option<i64>) -> u64 {
+    let mb = std::env::var("LOG_MAX_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .or_else(|| {
+            std::env::var("LOG_MAX_BYTES_GB")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map(|gb| gb.saturating_mul(1024))
+        })
+        .or_else(|| settings_log_max_mb.filter(|&v| v > 0).map(|v| v as u64))
+        .map(|v| v.clamp(128, 10240))
+        .unwrap_or(DEFAULT_LOG_MAX_MB);
+    mb * 1024 * 1024
+}
 
 pub fn data_max_bytes() -> u64 {
     let gb = std::env::var("DATA_MAX_BYTES_GB")
@@ -400,29 +421,306 @@ pub fn select_snapshots_to_prune_by_quota(
     delete_paths
 }
 
+pub fn is_log_filename(name: &str) -> bool {
+    if name.starts_with('.') {
+        return false;
+    }
+    let low = name.to_ascii_lowercase();
+    low.ends_with(".log")
+        || low.contains(".log.")
+        || low.ends_with(".jsonl")
+}
+
+#[derive(Debug, Clone)]
+pub struct LogDiskEntry {
+    pub path: PathBuf,
+    pub size: u64,
+    pub mtime_ms: i64,
+    pub is_active: bool,
+}
+
+pub fn collect_log_disk_entries(data_dir: &Path) -> Vec<LogDiskEntry> {
+    let mut out = Vec::new();
+    let scan_dir = |dir: &Path, accept_all_regular: bool, acc: &mut Vec<LogDiskEntry>| {
+        let Ok(rd) = fs::read_dir(dir) else {
+            return;
+        };
+        for item in rd.flatten() {
+            let p = item.path();
+            let name = item.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') {
+                continue;
+            }
+            let Ok(meta) = item.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            if !accept_all_regular && !is_log_filename(&name) {
+                continue;
+            }
+            let mtime_ms = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let is_active = matches!(
+                name.as_str(),
+                "backend.log" | "face-service.log" | "absensi-system.log"
+            );
+            acc.push(LogDiskEntry {
+                path: p,
+                size: meta.len(),
+                mtime_ms,
+                is_active,
+            });
+        }
+    };
+
+    scan_dir(data_dir, false, &mut out);
+    scan_dir(&data_dir.join("logs"), true, &mut out);
+    out
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LogOverwritePlan {
+    pub delete_paths: Vec<PathBuf>,
+    pub truncate_targets: Vec<(PathBuf, usize)>,
+    pub reclaimed_bytes: u64,
+}
+
+/// Memilih file log terlama untuk ditimpa/dihapus saat total data log melampaui batas (mis. 1 GB).
+/// Menjaga file log aktif (`backend.log`, `face-service.log`) selama segmen arsip lama masih cukup dipangkas.
+pub fn select_log_files_to_overwrite(
+    files: &[LogDiskEntry],
+    total_log_bytes_including_db: u64,
+    max_bytes: u64,
+    target_bytes: u64,
+    overwrite_enabled: bool,
+) -> LogOverwritePlan {
+    let mut plan = LogOverwritePlan::default();
+    if !overwrite_enabled || max_bytes == 0 || total_log_bytes_including_db <= max_bytes {
+        return plan;
+    }
+
+    let safe_target = target_bytes.min(max_bytes);
+    let mut remaining_total = total_log_bytes_including_db;
+
+    let mut archived: Vec<&LogDiskEntry> = files.iter().filter(|f| !f.is_active).collect();
+    archived.sort_by_key(|f| (f.mtime_ms, f.path.clone()));
+
+    for entry in archived {
+        if remaining_total <= safe_target {
+            break;
+        }
+        plan.delete_paths.push(entry.path.clone());
+        remaining_total = remaining_total.saturating_sub(entry.size);
+        plan.reclaimed_bytes = plan.reclaimed_bytes.saturating_add(entry.size);
+    }
+
+    if remaining_total <= safe_target {
+        return plan;
+    }
+
+    let mut active: Vec<&LogDiskEntry> = files.iter().filter(|f| f.is_active && f.size > 4096).collect();
+    active.sort_by_key(|f| std::cmp::Reverse(f.size));
+    for entry in active {
+        if remaining_total <= safe_target {
+            break;
+        }
+        let excess = remaining_total.saturating_sub(safe_target);
+        let new_max = entry.size.saturating_sub(excess).max(2048);
+        if new_max < entry.size {
+            let max_usize = new_max.min(usize::MAX as u64) as usize;
+            let expected_after = ((max_usize as f64) * 0.6).floor() as u64;
+            let freed = entry.size.saturating_sub(expected_after.max(1024));
+            plan.truncate_targets.push((entry.path.clone(), max_usize));
+            remaining_total = remaining_total.saturating_sub(freed);
+            plan.reclaimed_bytes = plan.reclaimed_bytes.saturating_add(freed);
+        }
+    }
+
+    plan
+}
+
+/// Memotong file log berukuran besar secara streaming (Seek + chunk copy) tanpa membaca seluruh file ke RAM,
+/// aman untuk file ratusan MB hingga multi-GB.
 pub fn cap_log_file_size(file_path: &Path, max_bytes: usize) -> bool {
     let Ok(meta) = fs::metadata(file_path) else {
         return false;
     };
-    if !meta.is_file() || (meta.len() as usize) <= max_bytes {
+    if !meta.is_file() || meta.len() <= (max_bytes as u64) {
         return false;
     }
-    let Ok(raw) = fs::read(file_path) else {
+    let file_len = meta.len();
+    let keep_bytes = (((max_bytes as f64) * 0.6).floor() as u64)
+        .max(1024)
+        .min(file_len);
+    let start_offset = file_len.saturating_sub(keep_bytes);
+
+    let Ok(mut src) = fs::File::open(file_path) else {
         return false;
     };
-    if raw.len() <= max_bytes {
+    if src.seek(SeekFrom::Start(start_offset)).is_err() {
         return false;
     }
-    let keep_bytes = ((max_bytes as f64 * 0.6).floor() as usize).max(1024).min(raw.len());
-    let tail_slice = &raw[raw.len() - keep_bytes..];
-    let clean_start = tail_slice
+
+    // Cari newline pertama pada tail agar potongan log dimulai di awal baris yang bersih
+    let mut probe = vec![0u8; (keep_bytes.min(8192)) as usize];
+    let Ok(n_probe) = src.read(&mut probe) else {
+        return false;
+    };
+    let clean_rel = probe[..n_probe]
         .iter()
         .position(|&b| b == b'\n')
-        .filter(|&pos| pos + 1 < tail_slice.len())
+        .filter(|&pos| (start_offset + pos as u64 + 1) < file_len)
         .map(|pos| pos + 1)
         .unwrap_or(0);
-    let kept = String::from_utf8_lossy(&tail_slice[clean_start..]).into_owned();
-    fs::write(file_path, kept.as_bytes()).is_ok()
+    let clean_offset = start_offset.saturating_add(clean_rel as u64);
+    if src.seek(SeekFrom::Start(clean_offset)).is_err() {
+        return false;
+    }
+
+    let parent = file_path.parent().unwrap_or_else(|| Path::new("."));
+    let fname = file_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("app.log");
+    let tmp_path = parent.join(format!(".tmp-trim-{}-{fname}", std::process::id()));
+
+    let copy_ok = (|| -> std::io::Result<()> {
+        let mut dst = fs::File::create(&tmp_path)?;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = src.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            dst.write_all(&buf[..n])?;
+        }
+        dst.flush()?;
+        Ok(())
+    })();
+
+    if copy_ok.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return false;
+    }
+    drop(src);
+
+    if fs::rename(&tmp_path, file_path).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return false;
+    }
+    true
+}
+
+struct RollingLogState {
+    logs_dir: PathBuf,
+    prefix: String,
+    active_path: PathBuf,
+    file: Option<fs::File>,
+    current_bytes: u64,
+    segment_max_bytes: u64,
+}
+
+impl RollingLogState {
+    fn open_or_init(&mut self) {
+        if self.file.is_some() {
+            return;
+        }
+        let _ = fs::create_dir_all(&self.logs_dir);
+        if let Ok(meta) = fs::metadata(&self.active_path) {
+            self.current_bytes = meta.len();
+        } else {
+            self.current_bytes = 0;
+        }
+        if let Ok(f) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.active_path)
+        {
+            self.file = Some(f);
+        }
+    }
+
+    fn rotate_if_needed(&mut self) {
+        if self.current_bytes < self.segment_max_bytes {
+            return;
+        }
+        self.file.take();
+        let stamp = Utc::now().format("%Y%m%d-%H%M%S-%3f").to_string();
+        let rotated = self.logs_dir.join(format!("{}.{stamp}.log", self.prefix));
+        let _ = fs::rename(&self.active_path, rotated);
+        self.current_bytes = 0;
+        self.open_or_init();
+    }
+}
+
+#[derive(Clone)]
+pub struct TeeRollingLogMakeWriter {
+    state: Arc<Mutex<RollingLogState>>,
+}
+
+pub struct TeeRollingLogWriter {
+    state: Arc<Mutex<RollingLogState>>,
+}
+
+impl TeeRollingLogMakeWriter {
+    pub fn new(data_dir: &Path, prefix: &str, segment_max_bytes: u64) -> Self {
+        let logs_dir = data_dir.join("logs");
+        let active_path = logs_dir.join(format!("{prefix}.log"));
+        let mut st = RollingLogState {
+            logs_dir,
+            prefix: prefix.to_string(),
+            active_path,
+            file: None,
+            current_bytes: 0,
+            segment_max_bytes: segment_max_bytes.max(1024),
+        };
+        st.open_or_init();
+        Self {
+            state: Arc::new(Mutex::new(st)),
+        }
+    }
+}
+
+impl Write for TeeRollingLogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let _ = std::io::stdout().write_all(buf);
+        if let Ok(mut guard) = self.state.lock() {
+            guard.open_or_init();
+            if let Some(f) = guard.file.as_mut() {
+                if f.write_all(buf).is_ok() {
+                    guard.current_bytes = guard.current_bytes.saturating_add(buf.len() as u64);
+                }
+            }
+            guard.rotate_if_needed();
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let _ = std::io::stdout().flush();
+        if let Ok(mut guard) = self.state.lock() {
+            if let Some(f) = guard.file.as_mut() {
+                let _ = f.flush();
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for TeeRollingLogMakeWriter {
+    type Writer = TeeRollingLogWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        TeeRollingLogWriter {
+            state: Arc::clone(&self.state),
+        }
+    }
 }
 
 pub fn compute_dir_size_bytes(dir: &Path) -> u64 {
@@ -587,5 +885,77 @@ mod tests {
 
         assert_eq!(disk_alert_80_bytes(), (data_max_bytes() * 80) / 100);
         assert_eq!(disk_stop_snapshots_90_bytes(), (data_max_bytes() * 90) / 100);
+    }
+
+    #[test]
+    fn test_select_log_files_to_overwrite_respects_1gb_cap_and_overwrite_toggle() {
+        let gib = 1024 * 1024 * 1024_u64;
+        assert_eq!(resolve_log_quota_bytes(None), gib);
+        assert_eq!(resolve_log_quota_bytes(Some(1024)), gib);
+
+        let files = vec![
+            LogDiskEntry {
+                path: PathBuf::from("/data/logs/backend.20261201.log"),
+                size: 350 * 1024 * 1024,
+                mtime_ms: 1000,
+                is_active: false,
+            },
+            LogDiskEntry {
+                path: PathBuf::from("/data/logs/backend.20261202.log"),
+                size: 400 * 1024 * 1024,
+                mtime_ms: 2000,
+                is_active: false,
+            },
+            LogDiskEntry {
+                path: PathBuf::from("/data/logs/backend.20261203.log"),
+                size: 320 * 1024 * 1024,
+                mtime_ms: 3000,
+                is_active: false,
+            },
+            LogDiskEntry {
+                path: PathBuf::from("/data/logs/backend.log"),
+                size: 50 * 1024 * 1024,
+                mtime_ms: 4000,
+                is_active: true,
+            },
+        ];
+        let total = 1120 * 1024 * 1024_u64; // 1.09 GB > 1 GB
+        let target = (gib * LOG_OVERWRITE_TARGET_PCT) / 100; // ~870 MB
+
+        // When overwrite=false, nothing is overwritten/deleted
+        let disabled_plan = select_log_files_to_overwrite(&files, total, gib, target, false);
+        assert!(disabled_plan.delete_paths.is_empty());
+        assert!(disabled_plan.truncate_targets.is_empty());
+
+        // When overwrite=true, oldest rotated files deleted first until <= 85% target
+        let plan = select_log_files_to_overwrite(&files, total, gib, target, true);
+        assert_eq!(
+            plan.delete_paths,
+            vec![
+                PathBuf::from("/data/logs/backend.20261201.log"),
+                PathBuf::from("/data/logs/backend.20261202.log"),
+            ]
+        );
+        assert!(plan.truncate_targets.is_empty());
+        assert_eq!(plan.reclaimed_bytes, 750 * 1024 * 1024);
+    }
+
+    #[test]
+    fn test_tee_rolling_log_writer_rotates_and_collects_segments() {
+        let tmp = TempDir::new().unwrap();
+        let make_w = TeeRollingLogMakeWriter::new(tmp.path(), "backend", 1200);
+        {
+            use tracing_subscriber::fmt::MakeWriter;
+            let mut w = make_w.make_writer();
+            let line = b"2026-12-04T12:00:00Z INFO rotated segment test payload\n";
+            for _ in 0..30 {
+                let _ = w.write_all(line);
+            }
+            let _ = w.flush();
+        }
+        let entries = collect_log_disk_entries(tmp.path());
+        assert!(entries.len() >= 2, "expected rotation into >=2 files, got {}", entries.len());
+        assert!(entries.iter().any(|e| e.is_active));
+        assert!(entries.iter().any(|e| !e.is_active));
     }
 }

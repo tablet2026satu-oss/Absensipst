@@ -2227,6 +2227,8 @@ pub fn default_settings_json() -> Value {
     m.insert("face_maintenance_target".into(), json!(0.70));
     m.insert("auto_backup_enabled".into(), json!(true));
     m.insert("backup_retention_count".into(), json!(2));
+    m.insert("log_max_mb".into(), json!(1024));
+    m.insert("log_overwrite_on_full".into(), json!(true));
     m.insert("auto_reembed_enabled".into(), json!(true));
     m.insert("last_nightly_reembed_date".into(), Value::Null);
     m.insert("last_nightly_reembed_summary".into(), Value::Null);
@@ -2567,6 +2569,11 @@ pub(crate) fn merge_and_normalize_settings(raw_json: Option<&str>) -> Value {
         let crd = clamp_i64(m.get("cluster_ready_days"), 1, 30, 2);
         let cdd = clamp_i64(m.get("cluster_delete_days"), 7, 730, 90);
         let brc = clamp_i64(m.get("backup_retention_count"), 1, 5, 2);
+        let log_max_mb = clamp_i64(m.get("log_max_mb"), 128, 10240, 1024);
+        let log_overwrite = m
+            .get("log_overwrite_on_full")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
         let adaptive = m
             .get("adaptive_threshold_enabled")
             .and_then(|v| v.as_bool())
@@ -2606,6 +2613,8 @@ pub(crate) fn merge_and_normalize_settings(raw_json: Option<&str>) -> Value {
         m.insert("cluster_ready_days".into(), json!(crd));
         m.insert("cluster_delete_days".into(), json!(cdd));
         m.insert("backup_retention_count".into(), json!(brc));
+        m.insert("log_max_mb".into(), json!(log_max_mb));
+        m.insert("log_overwrite_on_full".into(), json!(log_overwrite));
         m.insert("wa_provider".into(), json!(prov));
     }
     base
@@ -2651,6 +2660,7 @@ pub(crate) fn apply_env_settings_overrides(val: &mut Value) {
         (&["FACE_READY_MIN_DAYS", "FACE_CLUSTER_READY_DAYS"], "cluster_ready_days"),
         (&["FACE_ANON_CLUSTER_TTL_DAYS", "FACE_CLUSTER_DELETE_DAYS"], "cluster_delete_days"),
         (&["FACE_JPEG_QUALITY", "FACE_CAPTURE_JPEG_QUALITY"], "capture_jpeg_quality"),
+        (&["LOG_MAX_MB"], "log_max_mb"),
     ];
     for (env_keys, json_key) in map_pairs {
         if let Some(num) = read_env_f64(env_keys) {

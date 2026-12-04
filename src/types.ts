@@ -313,6 +313,8 @@ export interface SettingsMap {
   face_maintenance_target: number;
   auto_backup_enabled: boolean;
   backup_retention_count: number;
+  log_max_mb?: number;
+  log_overwrite_on_full?: boolean;
   auto_reembed_enabled?: boolean;
   last_nightly_reembed_date?: string | null;
   last_nightly_reembed_summary?: {
@@ -361,6 +363,12 @@ export interface StorageBreakdown {
   backups_bytes: number;
   tts_cache_bytes: number;
   logs_bytes: number;
+  db_logs_bytes?: number;
+  log_total_bytes?: number;
+  log_limit_bytes?: number;
+  log_usage_pct?: number;
+  log_overwrite_on_full?: boolean;
+  log_paused_full?: boolean;
   trash_bytes?: number;
   other_bytes: number;
   total_bytes: number;
@@ -374,6 +382,8 @@ export interface StorageBreakdown {
     notifications: number;
     guest_access_logs: number;
     auth_sessions: number;
+    face_rejection_logs?: number;
+    detection_stats?: number;
   };
 }
 

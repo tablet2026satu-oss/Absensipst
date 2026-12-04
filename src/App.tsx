@@ -571,6 +571,21 @@ export default function App() {
                   `Pembersihan storage selesai (${freedText} dibebaskan, ${prunedTotal} log lama & ${Number(rl.snapshots || 0)} snapshot yatim dihapus).`
                 );
               }}
+              onPruneLogs={
+                authUser.role === 'ADMIN'
+                  ? async () => {
+                      const res = await apiPost('/api/logs/prune');
+                      const freedText =
+                        Number(res.freed_bytes || 0) >= 1024 * 1024
+                          ? `${res.freed_mb} MB`
+                          : `${Math.round(Number(res.freed_bytes || 0) / 1024)} KB`;
+                      const rl = res.removed_logs ?? {};
+                      notify(
+                        `Timpah log baru selesai (${freedText} dibebaskan, ${Number(rl.log_files_overwritten || 0)} file & ${Number(rl.db_log_rows_overwritten || 0)} baris log dipangkas).`
+                      );
+                    }
+                  : undefined
+              }
               onMarkAllRead={async () => {
                 await apiPost('/api/notifications/read-all');
                 notify('Semua notifikasi ditandai sudah dibaca.');

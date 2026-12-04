@@ -15,6 +15,7 @@ mkdir -p \
   "$DATA_ROOT/snapshots" \
   "$DATA_ROOT/tts_cache" \
   "$DATA_ROOT/backups" \
+  "$DATA_ROOT/logs" \
   /var/log/supervisor
 
 chmod 700 "$SECRETS_DIR"

@@ -105,7 +105,7 @@ RUN ARCH="$(uname -m)"; \
     fi
 
 RUN mkdir -p /app/models/mediapipe_arcface /app/models/piper /app/bin \
-    /app/data/snapshots /app/data/.trash /app/data/ov_cache /app/data/tts_cache /app/data/backups \
+    /app/data/snapshots /app/data/.trash /app/data/ov_cache /app/data/tts_cache /app/data/backups /app/data/logs \
     /app/storage/secrets /app/storage/wa_auth /app/storage/debug /var/log/supervisor
 
 # Standalone Baileys WA Web Sidecar dependencies

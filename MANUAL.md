@@ -82,8 +82,9 @@ Masuk ke menu **Gerbang & Kamera**. Agar **5–8 kamera beresolusi 4MP–8MP** b
   - `Kualitas Foto Snapshot JPEG`: default **`92%`**.
   - `Kesamaan Wajah 1:N`: default **`0.60`** (adaptif: `0.55` foto sangat tajam, `0.62` kualitas menengah, margin Top-1 vs Top-2 `0.09`).
   - `Kualitas Foto Minimal`: default **`0.75`**.
-- **Log Penolakan Wajah (`Log Deteksi Wajah`)**:
+- **Log Penolakan Wajah (`Log Deteksi Wajah`) & Kuota Log 1 GB (Timpah Log Baru)**:
   - Menyimpan maks. **1.000 log terakhir** khusus alasan teknis mengapa wajah ditolak berdasarkan nilai terukur vs ambang batas (mis. `aspect_ratio`, `blur_laplacian`, `yaw_deg`, `below_threshold`, `ambiguous_margin`, `vote_insufficient`), sehingga admin/teknisi mudah menyetel kalibrasi.
+  - Seluruh file log layanan (`DATA_DIR/logs/backend.log` & `face-service.log`, dirotasi otomatis per `64 MB`) bersama tabel log SQLite dikendalikan oleh **Kuota Data Log 1 GB (`1024 MB`)** dengan fitur **Timpah Log Baru (Auto-Overwrite FIFO)** yang aktif secara default: ketika penuh ≥ 100%, log terlama otomatis ditimpah menuju 85% tanpa menyentuh foto/embedding siswa. Fitur ini bisa dipantau & dipicu manual di **Dashboard**, serta diatur nyala/matinya di **Pengaturan & User**.
 
 ---
 
@@ -132,8 +133,9 @@ Secara bawaan aplikasi **tidak memerlukan file `.env`** untuk langsung dijalanka
 ### B. Penyimpanan & Keamanan Internal
 | Variabel | Default Bawaan | Fungsi |
 | --- | --- | --- |
-| `DATA_DIR` | `/app/data` | Folder database SQLite, snapshot wajah, cache OpenVINO, TTS cache, dan backup. |
+| `DATA_DIR` | `/app/data` | Folder database SQLite, snapshot wajah, log layanan (`logs/`), cache OpenVINO, TTS cache, dan backup. |
 | `DATA_MAX_BYTES_GB` | `20` | Batas maksimal kapasitas `DATA_DIR` (GB) sebelum pembersihan snapshot/cache otomatis. |
+| `LOG_MAX_MB` | `1024` | Kuota maksimal data log (file log layanan + tabel log SQLite) dalam MB (default `1024` MB = `1 GB`) dengan mode **Timpah Log Baru** otomatis. |
 | `WA_STORAGE_DIR` | `/app/storage` | Folder kredensial login WhatsApp Web & file secret token. |
 | `INTERNAL_TOKEN_FILE` | `/app/storage/secrets/internal_token` | Lokasi token rahasia komunikasi internal antar service Rust (dibuat otomatis). |
 

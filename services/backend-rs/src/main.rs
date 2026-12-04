@@ -95,7 +95,14 @@ async fn sync_face_service_runtime(state: &AppState, consecutive_failures: &mut 
 }
 
 fn main() {
+    let cfg_boot = AppConfig::from_env();
+    let log_writer = absensi_backend_rs::system::TeeRollingLogMakeWriter::new(
+        &cfg_boot.data_dir,
+        "backend",
+        absensi_backend_rs::system::LOG_SEGMENT_ROTATE_BYTES,
+    );
     tracing_subscriber::fmt()
+        .with_writer(log_writer)
         .with_env_filter(
             std::env::var("RUST_LOG").unwrap_or_else(|_| "absensi_backend_rs=info".to_string()),
         )
@@ -190,46 +197,59 @@ async fn async_main() {
     let maint_state = state.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(10)).await;
-        let mut interval = tokio::time::interval(Duration::from_secs(6 * 3600));
+        // Cek cepat kuota log 1 GB & mode timpah otomatis setiap 5 menit; cleanup penuh & auto-backup setiap 6 jam.
+        let mut tick_count: u64 = 0;
+        let mut interval = tokio::time::interval(Duration::from_secs(300));
         loop {
             interval.tick().await;
-            if let Err(err) = maint_state.db.run_storage_cleanup(
+            let run_full_cleanup = tick_count % 72 == 0;
+            tick_count = tick_count.wrapping_add(1);
+
+            if run_full_cleanup {
+                if let Err(err) = maint_state.db.run_storage_cleanup(
+                    &maint_state.config.data_dir,
+                    &maint_state.config.sqlite_file,
+                    false,
+                ) {
+                    tracing::error!("[Maintenance] Error cleanup storage: {err}");
+                }
+                let (auto_backup, retention) = maint_state.db.get_backup_settings();
+                if auto_backup {
+                    let latest = maint_state
+                        .db
+                        .list_backups(&maint_state.config.data_dir)
+                        .into_iter()
+                        .next();
+                    let needs_backup = match latest {
+                        None => true,
+                        Some(b) => chrono::DateTime::parse_from_rfc3339(&b.created_at)
+                            .map(|dt| (chrono::Utc::now() - dt.with_timezone(&chrono::Utc)).num_hours() >= 20)
+                            .unwrap_or(true),
+                    };
+                    if needs_backup {
+                        match maint_state
+                            .db
+                            .run_compact_backup(&maint_state.config.data_dir, retention)
+                        {
+                            Ok(bk) => {
+                                let bk_name = bk.filename;
+                                let bk_bytes = bk.bytes;
+                                tracing::info!(
+                                    "[Backup] Auto-backup harian tersimpan: {bk_name} ({bk_bytes} bytes)"
+                                );
+                            }
+                            Err(err) => {
+                                tracing::error!("[Backup] Error auto-backup harian: {err}");
+                            }
+                        }
+                    }
+                }
+            } else if let Err(err) = maint_state.db.enforce_log_quota(
                 &maint_state.config.data_dir,
                 &maint_state.config.sqlite_file,
                 false,
             ) {
-                tracing::error!("[Maintenance] Error cleanup storage: {err}");
-            }
-            let (auto_backup, retention) = maint_state.db.get_backup_settings();
-            if auto_backup {
-                let latest = maint_state
-                    .db
-                    .list_backups(&maint_state.config.data_dir)
-                    .into_iter()
-                    .next();
-                let needs_backup = match latest {
-                    None => true,
-                    Some(b) => chrono::DateTime::parse_from_rfc3339(&b.created_at)
-                        .map(|dt| (chrono::Utc::now() - dt.with_timezone(&chrono::Utc)).num_hours() >= 20)
-                        .unwrap_or(true),
-                };
-                if needs_backup {
-                    match maint_state
-                        .db
-                        .run_compact_backup(&maint_state.config.data_dir, retention)
-                    {
-                        Ok(bk) => {
-                            let bk_name = bk.filename;
-                            let bk_bytes = bk.bytes;
-                            tracing::info!(
-                                "[Backup] Auto-backup harian tersimpan: {bk_name} ({bk_bytes} bytes)"
-                            );
-                        }
-                        Err(err) => {
-                            tracing::error!("[Backup] Error auto-backup harian: {err}");
-                        }
-                    }
-                }
+                tracing::error!("[Maintenance] Error enforce kuota log 1 GB: {err}");
             }
         }
     });

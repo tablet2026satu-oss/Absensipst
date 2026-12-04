@@ -24,6 +24,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/system/activate-production", post(activate_production))
         .route("/api/storage/breakdown", get(storage_breakdown))
         .route("/api/storage/cleanup", post(storage_cleanup))
+        .route("/api/logs/prune", post(logs_prune))
         .route("/api/backups", get(list_backups))
         .route("/api/backups/run", post(run_backup))
         .route("/api/backups/{filename}/download", get(download_backup))
@@ -133,6 +134,29 @@ async fn storage_cleanup(State(state): State<AppState>, headers: HeaderMap) -> R
         Err(e) => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Gagal membersihkan storage: {e}"),
+        ),
+    }
+}
+
+async fn logs_prune(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_auth(&state, &headers, Some(&["ADMIN"])) {
+        return resp;
+    }
+    match state
+        .db
+        .enforce_log_quota(&state.config.data_dir, &state.config.sqlite_file, true)
+    {
+        Ok(res) => Json(json!({
+            "ok": true,
+            "freed_mb": res.freed_mb,
+            "freed_bytes": res.freed_bytes,
+            "removed_logs": res.removed_logs,
+            "breakdown": res.breakdown,
+        }))
+        .into_response(),
+        Err(e) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Gagal memangkas/menimpah log lama: {e}"),
         ),
     }
 }
@@ -472,6 +496,8 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK);
         assert!(brk["breakdown"]["total_bytes"].as_u64().unwrap() > 0);
+        assert_eq!(brk["breakdown"]["log_limit_bytes"].as_u64().unwrap(), 1024 * 1024 * 1024);
+        assert_eq!(brk["breakdown"]["log_overwrite_on_full"], true);
 
         let (st, cln) = read_json(
             app.clone()
@@ -488,6 +514,21 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         assert!(cln["removed_logs"]["auth_sessions"].as_u64().unwrap() >= 1);
         assert_eq!(cln["removed_logs"]["log_files_truncated"], 1);
+
+        let (st, prune_res) = read_json(
+            app.clone()
+                .oneshot(
+                    Request::post("/api/logs/prune")
+                        .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(prune_res["ok"], true);
 
         // 7. Static snapshot endpoint + dotfile protection
         let snap_resp = app

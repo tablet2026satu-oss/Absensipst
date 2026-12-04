@@ -16,6 +16,7 @@ import {
   normalizeMaxFaceSize,
   normalizeMinFaceSize,
 } from '../lib/attendanceEngine';
+import { normalizeLogMaxMb } from '../lib/storageBudget';
 import { shouldSyncFormFromServer } from '../lib/uiRefreshGuard';
 
 interface SettingsUsersViewProps {
@@ -307,6 +308,8 @@ export const SettingsUsersView: React.FC<SettingsUsersViewProps> = ({
                 max_face_size: normalizedMaxFace,
                 capture_max_width: normalizeCaptureMaxWidth(form.capture_max_width ?? 0),
                 capture_jpeg_quality: Math.max(50, Math.min(98, Math.round(Number(form.capture_jpeg_quality) || 92))),
+                log_max_mb: normalizeLogMaxMb(form.log_max_mb ?? 1024),
+                log_overwrite_on_full: form.log_overwrite_on_full !== false,
               };
               await onSaveSettings(normalizedForm);
               lastSyncedRef.current = JSON.stringify(normalizedForm);
@@ -506,6 +509,40 @@ export const SettingsUsersView: React.FC<SettingsUsersViewProps> = ({
               />
               Auto Re-Embedding &amp; Gabung Wajah Terpisah (00:00 WIB)
             </label>
+          </div>
+
+          <div className="field-group">
+            <label htmlFor="set-log-max-mb" className="block text-xs text-slate-600 mb-1">
+              Kuota Maks Data Log (MB, Default 1024 = 1 GB)
+            </label>
+            <input
+              id="set-log-max-mb"
+              type="number"
+              min="128"
+              max="10240"
+              step="64"
+              value={form.log_max_mb ?? 1024}
+              onChange={(e) => updateForm('log_max_mb', Number(e.target.value))}
+              className="w-full border border-slate-300 rounded px-2.5 py-1.5 text-xs font-mono"
+            />
+            <div className="text-[11px] text-slate-500 mt-1">
+              Mencakup file log layanan (<span className="font-mono">DATA_DIR/logs/</span>) + tabel log SQLite (default 1024 MB / 1 GB).
+            </div>
+          </div>
+
+          <div className="sm:col-span-2 flex flex-col justify-end pb-1">
+            <label htmlFor="set-log-overwrite" className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer font-medium">
+              <input
+                id="set-log-overwrite"
+                type="checkbox"
+                checked={form.log_overwrite_on_full !== false}
+                onChange={(e) => updateForm('log_overwrite_on_full', e.target.checked)}
+              />
+              Timpah Log Lama dengan Log Baru saat penuh ≥ {normalizeLogMaxMb(form.log_max_mb)} MB (Auto-Overwrite FIFO)
+            </label>
+            <div className="text-[11px] text-slate-500 mt-1 ml-5">
+              Bila dicentang, saat total log mencapai batas (1 GB) sistem otomatis menimpah/menghapus segmen log &amp; log diagnostik terlama menuju 85%.
+            </div>
           </div>
 
           <details className="sm:col-span-2 lg:col-span-3 border border-slate-200 rounded-md bg-slate-50/70 px-4 py-3">

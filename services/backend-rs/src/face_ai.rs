@@ -1248,6 +1248,12 @@ pub struct StorageBreakdown {
     pub backups_bytes: u64,
     pub tts_cache_bytes: u64,
     pub logs_bytes: u64,
+    pub db_logs_bytes: u64,
+    pub log_total_bytes: u64,
+    pub log_limit_bytes: u64,
+    pub log_usage_pct: f64,
+    pub log_overwrite_on_full: bool,
+    pub log_paused_full: bool,
     pub other_bytes: u64,
     pub total_bytes: u64,
     pub limit_bytes: u64,
@@ -1264,9 +1270,18 @@ pub struct StorageRowCounts {
     pub notifications: i64,
     pub guest_access_logs: i64,
     pub auth_sessions: i64,
+    pub face_rejection_logs: i64,
+    pub detection_stats: i64,
 }
 
-pub fn compute_storage_files_breakdown(data_dir: &Path, sqlite_file: &Path, rows: StorageRowCounts) -> StorageBreakdown {
+pub fn compute_storage_files_breakdown(
+    data_dir: &Path,
+    sqlite_file: &Path,
+    rows: StorageRowCounts,
+    db_logs_bytes: u64,
+    log_limit_bytes: u64,
+    log_overwrite_on_full: bool,
+) -> StorageBreakdown {
     let sqlite_shm = PathBuf::from(format!("{}-shm", sqlite_file.display()));
     let sqlite_wal = PathBuf::from(format!("{}-wal", sqlite_file.display()));
     let sqlite_bytes = file_size_bytes(sqlite_file) + file_size_bytes(&sqlite_shm);
@@ -1297,7 +1312,7 @@ pub fn compute_storage_files_breakdown(data_dir: &Path, sqlite_file: &Path, rows
                 if p == sqlite_file || p == sqlite_shm || p == sqlite_wal {
                     continue;
                 }
-                if name.ends_with(".log") || name.ends_with(".log.1") {
+                if crate::system::is_log_filename(&name) {
                     logs_bytes += meta.len();
                 } else {
                     root_other_bytes += meta.len();
@@ -1329,6 +1344,11 @@ pub fn compute_storage_files_breakdown(data_dir: &Path, sqlite_file: &Path, rows
     let disk_alert_80 = total_bytes >= crate::system::disk_alert_80_bytes();
     let snapshots_paused_90 = total_bytes >= crate::system::disk_stop_snapshots_90_bytes();
 
+    let safe_log_limit = log_limit_bytes.max(1);
+    let log_total_bytes = logs_bytes.saturating_add(db_logs_bytes);
+    let log_usage_pct = (((log_total_bytes as f64 / safe_log_limit as f64) * 100.0) * 10.0).round() / 10.0;
+    let log_paused_full = !log_overwrite_on_full && log_total_bytes >= safe_log_limit;
+
     StorageBreakdown {
         sqlite_bytes,
         wal_bytes,
@@ -1337,6 +1357,12 @@ pub fn compute_storage_files_breakdown(data_dir: &Path, sqlite_file: &Path, rows
         backups_bytes,
         tts_cache_bytes,
         logs_bytes,
+        db_logs_bytes,
+        log_total_bytes,
+        log_limit_bytes: safe_log_limit,
+        log_usage_pct,
+        log_overwrite_on_full,
+        log_paused_full,
         other_bytes,
         total_bytes,
         limit_bytes,

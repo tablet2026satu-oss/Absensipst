@@ -8,13 +8,14 @@ import {
   summarizeEmbeddingDimensions,
 } from '../lib/attendanceEngine';
 import { buildDailyAttendanceTrend } from '../lib/attendanceTrend';
-import { TOTAL_STORAGE_LIMIT_BYTES, computeStorageBudgetStatus } from '../lib/storageBudget';
+import { TOTAL_STORAGE_LIMIT_BYTES, computeLogBudgetStatus, computeStorageBudgetStatus } from '../lib/storageBudget';
 import type { AppDatabase, StorageBreakdown, WorkerStatusResponse } from '../types';
 
 interface DashboardViewProps {
   db: AppDatabase;
   workerStatus?: WorkerStatusResponse | null;
   onCleanupStorage: () => Promise<void>;
+  onPruneLogs?: () => Promise<void>;
   onMarkAllRead: () => Promise<void>;
   onActivateProduction?: () => Promise<void>;
   onMigrateEmbeddings?: () => Promise<void>;
@@ -26,6 +27,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   db,
   workerStatus,
   onCleanupStorage,
+  onPruneLogs,
   onMarkAllRead,
   onActivateProduction,
   onMigrateEmbeddings,
@@ -35,6 +37,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [confirmProd, setConfirmProd] = useState(false);
   const [activatingProd, setActivatingProd] = useState(false);
   const [migratingEmb, setMigratingEmb] = useState(false);
+  const [pruningLogs, setPruningLogs] = useState(false);
 
   const today = getJakartaNowParts().dateStr;
   const todayRecords = db.daily_attendance.filter((d) => d.tanggal === today);
@@ -63,6 +66,18 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     rows: { attendance_logs: 0, wa_queue: 0, notifications: 0, guest_access_logs: 0, auth_sessions: 0 },
   };
   const budget = computeStorageBudgetStatus(effectiveBreakdown);
+  const logBudget = computeLogBudgetStatus(effectiveBreakdown, db.settings);
+  const logLimitMb = Math.round(logBudget.logLimitBytes / (1024 * 1024));
+  const logLimitGb = Math.round((logBudget.logLimitBytes / (1024 * 1024 * 1024)) * 100) / 100;
+  const logUsedMb = Math.round((logBudget.logTotalBytes / (1024 * 1024)) * 100) / 100;
+  const logFileMb = Math.round((logBudget.logFileBytes / (1024 * 1024)) * 100) / 100;
+  const logDbMb = Math.round((logBudget.logDbBytes / (1024 * 1024)) * 100) / 100;
+  const logTone =
+    logBudget.level === 'NORMAL'
+      ? { text: 'text-emerald-700', fill: '#059669' }
+      : logBudget.level === 'WARNING'
+        ? { text: 'text-amber-700', fill: '#d97706' }
+        : { text: 'text-red-700', fill: '#dc2626' };
   const limitGb = Math.round((budget.limitBytes / (1024 * 1024 * 1024)) * 100) / 100;
   const storageGb = Math.round((budget.totalBytes / (1024 * 1024 * 1024)) * 100) / 100;
   const storageMb = Math.round((budget.totalBytes / (1024 * 1024)) * 100) / 100;
@@ -820,6 +835,70 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               </div>
             </div>
           )}
+
+          {/* 1 GB Rolling Log Quota + Timpah Log Baru Panel */}
+          <div className="mt-4 pt-4 border-t border-slate-200 space-y-2.5">
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0 flex-1">
+                <h3 className="text-xs font-semibold text-slate-900">
+                  Kuota Data Log (Maks {logLimitGb >= 1 ? `${logLimitGb.toFixed(2)} GB` : `${logLimitMb} MB`})
+                </h3>
+                <div className="text-[11px] text-slate-500">
+                  Timpah Log Baru:{' '}
+                  <strong className={logBudget.overwriteEnabled ? 'text-emerald-700' : 'text-amber-700'}>
+                    {logBudget.overwriteEnabled ? 'AKTIF (auto-overwrite terlama)' : 'NONAKTIF (tahan & jeda log diagnostik)'}
+                  </strong>
+                </div>
+              </div>
+              {onPruneLogs && (
+                <button
+                  type="button"
+                  disabled={pruningLogs}
+                  onClick={async () => {
+                    setPruningLogs(true);
+                    try {
+                      await onPruneLogs();
+                    } finally {
+                      setPruningLogs(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 rounded-md whitespace-nowrap shrink-0"
+                >
+                  <RefreshCw className={`w-3 h-3 ${pruningLogs ? 'animate-spin' : ''}`} />
+                  {pruningLogs ? 'Memangkas...' : 'Timpah / Pangkas Log'}
+                </button>
+              )}
+            </div>
+
+            {logBudget.pausedFull && (
+              <div role="alert" className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-900">
+                Kuota log penuh dan Mode Timpah Log Baru nonaktif — log diagnostik (penolakan &amp; stats 5 menit) dijeda sementara, absensi siswa tetap berjalan normal.
+              </div>
+            )}
+
+            <div className="flex items-baseline justify-between text-xs font-mono tabular-nums">
+              <span className={`font-semibold ${logTone.text}`}>
+                {logUsedMb.toFixed(2)} MB / {logLimitMb} MB
+              </span>
+              <span className="text-slate-600">
+                File: <strong>{logFileMb.toFixed(2)} MB</strong> · DB Log: <strong>{logDbMb.toFixed(2)} MB</strong> ({logBudget.usedPct}%)
+              </span>
+            </div>
+
+            <progress
+              max={100}
+              value={logBudget.usedPct}
+              aria-label={`Penggunaan kuota data log ${logUsedMb.toFixed(2)} MB dari ${logLimitMb} MB`}
+              style={{
+                ['--progress-fill' as string]: logTone.fill,
+              }}
+              className="storage-progress"
+            />
+
+            <div className="text-[11px] text-slate-500">
+              Menggabungkan file log layanan (<span className="font-mono">DATA_DIR/logs/</span> rotasi per 64 MB) + tabel log SQLite. Saat penuh ≥ 100%, log lama otomatis ditimpah ke target 85% ({Math.round(logLimitMb * 0.85)} MB) tanpa menghapus profil siswa.
+            </div>
+          </div>
         </section>
 
         <section className="bg-white border border-slate-200 rounded-lg p-5">

@@ -2,12 +2,17 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   CLUSTER_MAX_HITS,
+  LOGS_MAX_BYTES,
+  LOG_QUOTA_DEFAULT_MB,
   STORED_SNAPSHOT_MAX_SIDE_PX,
   TOTAL_STORAGE_LIMIT_BYTES,
   compactSecondaryRecords,
   computeDownscaleDimensions,
+  computeLogBudgetStatus,
   computeStorageBudgetStatus,
+  normalizeLogMaxMb,
   roundEmbeddingForJson,
+  selectLogFilesToOverwrite,
   selectSnapshotsToPruneByQuota,
 } from './storageBudget';
 import type { AnonymousCluster, AttendanceLog, FaceUpdateReview, Visitor } from '../types';
@@ -176,3 +181,60 @@ test('computeDownscaleDimensions, roundEmbeddingForJson, and computeStorageBudge
   assert.equal(critical.snapshotsPaused90, true);
   assert.equal(critical.needsEmergencyTrim, true);
 });
+
+test('1 GB log quota normalization, budget status, and Timpah Log Baru (FIFO overwrite) behave deterministically', () => {
+  assert.equal(LOG_QUOTA_DEFAULT_MB, 1024);
+  assert.equal(LOGS_MAX_BYTES, 1024 * 1024 * 1024);
+  assert.equal(normalizeLogMaxMb(undefined), 1024);
+  assert.equal(normalizeLogMaxMb(32), 128);
+  assert.equal(normalizeLogMaxMb(99999), 10240);
+
+  const fullBd = computeLogBudgetStatus(
+    {
+      sqlite_bytes: 500 * 1024 ** 2,
+      wal_bytes: 0,
+      snapshots_bytes: 0,
+      backups_bytes: 0,
+      tts_cache_bytes: 0,
+      logs_bytes: 900 * 1024 ** 2,
+      db_logs_bytes: 150 * 1024 ** 2,
+      other_bytes: 0,
+      total_bytes: 1550 * 1024 ** 2,
+      rows: { attendance_logs: 1000, wa_queue: 200, notifications: 50, guest_access_logs: 10, auth_sessions: 5 },
+    },
+    { log_max_mb: 1024, log_overwrite_on_full: false }
+  );
+  assert.equal(fullBd.logLimitBytes, 1024 * 1024 * 1024);
+  assert.equal(fullBd.logTotalBytes, 1050 * 1024 ** 2);
+  assert.equal(fullBd.pausedFull, true);
+  assert.equal(fullBd.level, 'CRITICAL');
+
+  const entries = [
+    { path: '/data/logs/backend.20261201.log', size: 400 * 1024 ** 2, mtimeMs: 1000, isActive: false },
+    { path: '/data/logs/backend.20261202.log', size: 400 * 1024 ** 2, mtimeMs: 2000, isActive: false },
+    { path: '/data/logs/backend.log', size: 280 * 1024 ** 2, mtimeMs: 3000, isActive: true },
+  ];
+  const totalBytes = 1080 * 1024 ** 2;
+
+  const skipped = selectLogFilesToOverwrite({
+    entries,
+    totalLogBytes: totalBytes,
+    limitBytes: LOGS_MAX_BYTES,
+    overwriteEnabled: false,
+  });
+  assert.equal(skipped.skippedOverwriteDisabled, true);
+  assert.deepEqual(skipped.deletePaths, []);
+  assert.equal(skipped.reclaimedBytes, 0);
+
+  const overwritten = selectLogFilesToOverwrite({
+    entries,
+    totalLogBytes: totalBytes,
+    limitBytes: LOGS_MAX_BYTES,
+    overwriteEnabled: true,
+  });
+  assert.equal(overwritten.skippedOverwriteDisabled, false);
+  assert.deepEqual(overwritten.deletePaths, ['/data/logs/backend.20261201.log']);
+  assert.equal(overwritten.truncateTargets.length, 0);
+  assert.equal(overwritten.reclaimedBytes, 400 * 1024 ** 2);
+});
+
