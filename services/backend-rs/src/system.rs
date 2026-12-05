@@ -896,19 +896,19 @@ mod tests {
         let files = vec![
             LogDiskEntry {
                 path: PathBuf::from("/data/logs/backend.20261201.log"),
-                size: 350 * 1024 * 1024,
+                size: 200 * 1024 * 1024,
                 mtime_ms: 1000,
                 is_active: false,
             },
             LogDiskEntry {
                 path: PathBuf::from("/data/logs/backend.20261202.log"),
-                size: 400 * 1024 * 1024,
+                size: 200 * 1024 * 1024,
                 mtime_ms: 2000,
                 is_active: false,
             },
             LogDiskEntry {
                 path: PathBuf::from("/data/logs/backend.20261203.log"),
-                size: 320 * 1024 * 1024,
+                size: 670 * 1024 * 1024,
                 mtime_ms: 3000,
                 is_active: false,
             },
@@ -927,7 +927,7 @@ mod tests {
         assert!(disabled_plan.delete_paths.is_empty());
         assert!(disabled_plan.truncate_targets.is_empty());
 
-        // When overwrite=true, oldest rotated files deleted first until <= 85% target
+        // When overwrite=true, 1120 - 200 = 920 MB (> 870 MB), then -200 = 720 MB (<= 870 MB)
         let plan = select_log_files_to_overwrite(&files, total, gib, target, true);
         assert_eq!(
             plan.delete_paths,
@@ -937,7 +937,7 @@ mod tests {
             ]
         );
         assert!(plan.truncate_targets.is_empty());
-        assert_eq!(plan.reclaimed_bytes, 750 * 1024 * 1024);
+        assert_eq!(plan.reclaimed_bytes, 400 * 1024 * 1024);
     }
 
     #[test]
