@@ -467,6 +467,54 @@ pub(crate) fn init_sqlite_connection(sqlite_path: &Path) -> Result<Connection> {
             CREATE INDEX IF NOT EXISTS idx_face_rej_stage ON face_rejection_logs(stage, id DESC);
             CREATE INDEX IF NOT EXISTS idx_face_rej_reason ON face_rejection_logs(reason_code, id DESC);
             CREATE INDEX IF NOT EXISTS idx_face_rej_cam ON face_rejection_logs(camera_id, id DESC);
+
+            CREATE TABLE IF NOT EXISTS api_keys (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              app_name TEXT NOT NULL DEFAULT 'SAS_LMS',
+              label TEXT NOT NULL,
+              key_prefix TEXT NOT NULL,
+              key_hash TEXT NOT NULL UNIQUE,
+              scopes_json TEXT NOT NULL DEFAULT '[]',
+              is_active INTEGER NOT NULL DEFAULT 1,
+              expires_at TEXT,
+              last_used_at TEXT,
+              last_used_ip TEXT,
+              request_count INTEGER NOT NULL DEFAULT 0,
+              created_by INTEGER,
+              created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_api_keys_app ON api_keys(app_name, is_active);
+
+            CREATE TABLE IF NOT EXISTS student_external_mappings (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              provider TEXT NOT NULL DEFAULT 'SAS_LMS',
+              student_id INTEGER NOT NULL,
+              external_id TEXT NOT NULL,
+              external_nisn TEXT NOT NULL DEFAULT '',
+              external_nis TEXT NOT NULL DEFAULT '',
+              external_nama TEXT NOT NULL DEFAULT '',
+              external_kelas TEXT NOT NULL DEFAULT '',
+              match_method TEXT NOT NULL DEFAULT 'MANUAL',
+              match_confidence REAL NOT NULL DEFAULT 1.0,
+              synced_at TEXT NOT NULL,
+              metadata_json TEXT NOT NULL DEFAULT '{}',
+              UNIQUE(provider, student_id),
+              UNIQUE(provider, external_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_ext_map_provider ON student_external_mappings(provider, student_id);
+
+            CREATE TABLE IF NOT EXISTS integration_sync_logs (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              provider TEXT NOT NULL DEFAULT 'SAS_LMS',
+              direction TEXT NOT NULL,
+              action TEXT NOT NULL,
+              status TEXT NOT NULL,
+              summary_json TEXT NOT NULL DEFAULT '{}',
+              http_status INTEGER,
+              error_msg TEXT,
+              created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_int_logs_provider ON integration_sync_logs(provider, id DESC);
             "#,
         )?;
 
@@ -1142,6 +1190,10 @@ impl DbPool {
             )?;
             tx.execute(
                 "DELETE FROM wa_queue WHERE student_id = ?1",
+                params![student_id],
+            )?;
+            tx.execute(
+                "DELETE FROM student_external_mappings WHERE student_id = ?1",
                 params![student_id],
             )?;
             tx.execute("DELETE FROM students WHERE id = ?1", params![student_id])?;

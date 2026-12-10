@@ -8,6 +8,7 @@ use absensi_backend_rs::{
         build_router,
         clusters::run_nightly_reembed_and_merge,
         face::{call_face_service_get, call_face_service_post, FaceServiceResult},
+        integrations::run_sas_lms_student_pull_sync,
         wa::process_wa_queue_once,
         AppState,
     },
@@ -260,6 +261,29 @@ async fn async_main() {
             let jitter_ms: u64 = 60_000 + rand::thread_rng().gen_range(0..60_000);
             tokio::time::sleep(Duration::from_millis(jitter_ms)).await;
             let _ = process_wa_queue_once(&wa_state).await;
+        }
+    });
+
+    let sas_state = state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            interval.tick().await;
+            match run_sas_lms_student_pull_sync(&sas_state, false).await {
+                Ok(res) if res.get("did_run").and_then(Value::as_bool) == Some(true) => {
+                    tracing::info!(
+                        "[SAS-LMS AutoSync] Sinkronisasi otomatis siswa selesai: total={}, cocok={}, baru={}",
+                        res["total"],
+                        res["matched"],
+                        res["created"]
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!("[SAS-LMS AutoSync] Gagal: {err}");
+                }
+            }
         }
     });
 

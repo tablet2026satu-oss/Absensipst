@@ -2,6 +2,7 @@ pub mod attendance;
 pub mod auth;
 pub mod clusters;
 pub mod face;
+pub mod integrations;
 pub mod master;
 pub mod portal;
 pub mod system;
@@ -39,9 +40,11 @@ pub struct AppState {
     pub start_instant: Instant,
     pub login_limiter: RateLimiter,
     pub setup_limiter: RateLimiter,
+    pub sas_api_limiter: RateLimiter,
     pub hadir_cache: Arc<Mutex<Option<(String, u64, i64, HadirRosterPayload)>>>,
     pub face_runtime: FaceRuntimeState,
     pub nightly_reembed_running: Arc<AtomicBool>,
+    pub sas_auto_sync_running: Arc<AtomicBool>,
     pub ws_tx: broadcast::Sender<Value>,
     pub panggil_cooldown: WsCooldownTracker,
     pub wa_round_robin_cursor: Arc<Mutex<Option<i64>>>,
@@ -56,9 +59,11 @@ impl AppState {
             start_instant: Instant::now(),
             login_limiter: RateLimiter::new(10, 15 * 60_000),
             setup_limiter: RateLimiter::new(8, 15 * 60_000),
+            sas_api_limiter: RateLimiter::new(120, 60_000),
             hadir_cache: Arc::new(Mutex::new(None)),
             face_runtime: FaceRuntimeState::new(),
             nightly_reembed_running: Arc::new(AtomicBool::new(false)),
+            sas_auto_sync_running: Arc::new(AtomicBool::new(false)),
             ws_tx,
             panggil_cooldown: WsCooldownTracker::new(),
             wa_round_robin_cursor: Arc::new(Mutex::new(None)),
@@ -80,6 +85,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(clusters::router())
         .merge(portal::router())
         .merge(system::router())
+        .merge(integrations::router())
         .merge(wa::router())
         .fallback(wa::spa_static_fallback)
         .layer(middleware::from_fn_with_state(

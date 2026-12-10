@@ -7,6 +7,7 @@ export const CONFIG_FORM_TABS = new Set<string>([
   'whatsapp',
   'students',
   'cameras',
+  'sas-lms',
 ]);
 
 export function isConfigFormTab(tab: string): boolean {

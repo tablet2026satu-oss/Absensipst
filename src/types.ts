@@ -513,3 +513,135 @@ export interface FaceRejectionLogsResponse {
   cameras: Array<{ id: number; nama_kamera: string }>;
 }
 
+export type SasApiScope =
+  | 'attendance:read'
+  | 'attendance:write'
+  | 'students:read'
+  | 'students:sync'
+  | 'face:match';
+
+export interface SasApiKey {
+  id: number;
+  app_name: string;
+  label: string;
+  key_prefix: string;
+  scopes: string[];
+  is_active: boolean;
+  expires_at: string | null;
+  last_used_at: string | null;
+  last_used_ip: string | null;
+  request_count: number;
+  created_by: number | null;
+  created_at: string;
+}
+
+export type SasPullAuthType = 'NONE' | 'BEARER' | 'X_API_KEY';
+
+export interface SasLmsConfig {
+  enabled: boolean;
+  webhook_url: string;
+  auto_push_attendance: boolean;
+  auto_push_students: boolean;
+  has_webhook_secret: boolean;
+  webhook_secret_masked: string;
+  auto_sync_students_enabled: boolean;
+  lms_students_pull_url: string;
+  lms_pull_auth_type: SasPullAuthType;
+  has_lms_pull_token: boolean;
+  lms_pull_token_masked: string;
+  auto_sync_interval_minutes: number;
+  auto_sync_update_existing: boolean;
+  auto_sync_create_missing_classes: boolean;
+  last_auto_sync_at: string | null;
+  last_auto_sync_status: string | null;
+  last_auto_sync_summary: string | null;
+  updated_at: string | null;
+}
+
+export interface SasStudentMapping {
+  id: number;
+  provider: string;
+  student_id: number;
+  nis: string;
+  nisn: string;
+  nama: string;
+  kelas: string;
+  external_id: string;
+  external_nisn: string;
+  external_nis: string;
+  external_nama: string;
+  external_kelas: string;
+  match_method: string;
+  match_confidence: number;
+  synced_at: string;
+}
+
+export interface SasIntegrationLog {
+  id: number;
+  provider: string;
+  direction: string;
+  action: string;
+  status: string;
+  summary: Record<string, unknown>;
+  http_status: number | null;
+  error_msg: string | null;
+  created_at: string;
+}
+
+export interface SasLmsOverviewResponse {
+  ok: boolean;
+  provider: string;
+  config: SasLmsConfig;
+  api_keys: SasApiKey[];
+  mappings: SasStudentMapping[];
+  logs: SasIntegrationLog[];
+  stats: {
+    total_students: number;
+    embedded_students: number;
+    mapped_students: number;
+    active_keys: number;
+  };
+}
+
+export interface SasMatchCandidateInput {
+  externalId?: string;
+  nis?: string;
+  nisn?: string;
+  nama?: string;
+  kelas?: string;
+  tanggalLahir?: string;
+  waOrtu?: string;
+}
+
+export interface SasMatchPreviewResultItem {
+  external_id: string | null;
+  matched: boolean;
+  match_method: string;
+  confidence: number;
+  mapping_saved: boolean;
+  input?: {
+    nisn?: string;
+    nis?: string;
+    nama?: string;
+    kelas?: string;
+  };
+  student: {
+    student_id: number;
+    nis: string;
+    nisn: string;
+    nama: string;
+    kelas: string;
+    status: string;
+    has_face_embedding: boolean;
+  } | null;
+}
+
+export interface SasMatchPreviewResponse {
+  ok: boolean;
+  provider: string;
+  total: number;
+  matched: number;
+  unmatched: number;
+  saved_mappings: number;
+  matches: SasMatchPreviewResultItem[];
+}

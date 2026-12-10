@@ -403,7 +403,19 @@ async fn override_attendance(
         auth_user.id,
         &now_str,
     ) {
-        Ok(()) => Json(json!({ "ok": true, "by_role": auth_user.role })).into_response(),
+        Ok(()) => {
+            crate::routes::integrations::spawn_sas_attendance_webhook(
+                &state,
+                json!({
+                    "student_id": student_id,
+                    "tanggal": tanggal,
+                    "status": status,
+                    "tipe": "MANUAL_OVERRIDE",
+                    "timestamp": now_str,
+                }),
+            );
+            Json(json!({ "ok": true, "by_role": auth_user.role })).into_response()
+        }
         Err(e) => map_db_err(e),
     }
 }
@@ -505,6 +517,20 @@ async fn simulate_recognition(
                 spawn_face_camera_reload(&state);
             }
             if !deduplicated {
+                crate::routes::integrations::spawn_sas_attendance_webhook(
+                    &state,
+                    json!({
+                        "student_id": sid,
+                        "nisn": nisn,
+                        "nama": nama,
+                        "kelas": kelas_nama,
+                        "gate_id": gate_id,
+                        "camera_id": camera_id,
+                        "tipe": log_type,
+                        "status": log_status,
+                        "timestamp": time_now,
+                    }),
+                );
                 state.broadcast_ws(json!({
                     "event": "attendance_updated",
                     "camera_id": camera_id,

@@ -117,6 +117,29 @@ Masuk ke menu **Gerbang & Kamera**. Agar **5–8 kamera beresolusi 4MP–8MP** b
 
 ---
 
+## 9B. Integrasi Aplikasi SAS LMS (API Key, Kehadiran, Sync & Pencocokan Siswa)
+
+Admin dapat menghubungkan sistem absensi ini ke aplikasi eksternal **SAS LMS** melalui menu **Integrasi SAS LMS**:
+
+1. **Pembuatan & Rotasi API Key (`sas_live_...`)**:
+   - Buat API Key baru sesuai kebutuhan izin akses (*scopes*): `attendance:read`, `attendance:write`, `students:read`, `students:sync`, `face:match`.
+   - Token lengkap hanya ditampilkan **satu kali** saat dibuat atau dirotasi; database hanya menyimpan hash SHA-256 dan mendukung revoke/hapus sewaktu-waktu.
+2. **Endpoint Eksternal SAS LMS** (kirim header `X-API-Key: <token>` atau `Authorization: Bearer <token>`):
+   - `GET /api/integrations/sas-lms/status` — Verifikasi koneksi, ringkasan hadir hari ini & info sekolah.
+   - `GET /api/integrations/sas-lms/attendance` — Tarik rekap kehadiran harian (`daily_attendance`) & opsional log tap (`include_raw_logs=true`) berdasarkan `tanggal`, `start_date`/`end_date`, `kelas_id`, `jurusan`, atau `status`.
+   - `POST /api/integrations/sas-lms/attendance` — Catat/perbarui kehadiran (`HADIR`, `TERLAMBAT`, `IZIN`, `SAKIT`, `ALPA`) dari SAS LMS.
+   - `GET /api/integrations/sas-lms/students` — Ekspor master siswa lengkap dengan status mapping `external_id` dan kesiapan embedding wajah (`has_face_embedding`).
+   - `POST /api/integrations/sas-lms/students/sync` — Sinkronisasi master siswa dua arah dari SAS LMS (otomatis membuat jurusan/kelas bila belum ada & menautkan `external_id`).
+   - `POST /api/integrations/sas-lms/students/match` — Pencocokan deterministik data siswa SAS LMS ke siswa lokal (`external_id` → `NISN` → `NIS` → `Nama + Kelas + Tgl Lahir`) dan simpan mapping.
+   - `POST /api/integrations/sas-lms/face-match` — Pencocokan foto wajah 1:N (`photoDataUrl`/`image_base64`) ke galeri AI atau pencarian identitas siswa beserta kehadiran hari ini.
+3. **Webhook Real-Time Kehadiran ke SAS LMS**:
+   - Aktifkan Auto-Push Webhook agar setiap tap kehadiran baru mengirim event `attendance.recorded` secara langsung ke URL SAS LMS dengan tanda tangan HMAC-SHA256 pada header `X-SAS-Signature`.
+4. **Sinkronisasi Otomatis Data Siswa (`SAS LMS → Absensi`)**:
+   - Aktifkan **Auto-Sync Siswa Berkala** (interval `15 menit` hingga `24 jam`) dengan URL endpoint JSON daftar siswa SAS LMS (`lms_students_pull_url`), lalu klik **Sync Sekarang** bila ingin menarik seketika (`POST /api/integrations/sas-lms/sync-now`).
+   - Pencocokan berjalan otomatis dengan urutan `external_id` → `NISN` → `NIS` → `Nama + Kelas + Tgl Lahir`, memperbarui nama/kelas/status/WA tanpa menghapus **embedding wajah 512-D** yang sudah terekam, serta membuat jurusan/kelas/siswa baru bila belum ada.
+
+---
+
 ## 10. Manual Lengkap Variabel Environment (`.env.example`) untuk Teknisi
 
 Secara bawaan aplikasi **tidak memerlukan file `.env`** untuk langsung dijalankan (`docker compose up -d --build`). Namun bila teknisi ingin mengubah perilaku hardware, thread, atau ambang AI melalui file `.env`, berikut fungsi setiap variabelnya (detail komentar juga tersedia di `.env.example`):

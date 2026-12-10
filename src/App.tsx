@@ -23,6 +23,7 @@ import { LoginView } from './components/LoginView';
 import { SetupWizardView } from './components/SetupWizardView';
 import { ProductionSetupView } from './components/ProductionSetupView';
 import { FaceRejectionLogsView } from './components/FaceRejectionLogsView';
+import { SasLmsIntegrationView } from './components/SasLmsIntegrationView';
 import { shouldPauseBackgroundBootstrap } from './lib/uiRefreshGuard';
 import type {
   AppDatabase,
@@ -46,11 +47,12 @@ const TAB_TITLES: Record<NavTab, string> = {
   'rejection-logs': 'Log Penolakan Deteksi & Pencocokan Wajah',
   schedules: 'Jadwal, Override Kelas & Exception',
   whatsapp: 'WhatsApp Gateway & Antrean',
+  'sas-lms': 'API Key & Integrasi SAS LMS',
   settings: 'Pengaturan Sistem, User & Notifikasi',
 };
 
 const ROLE_ALLOWED_TABS: Record<User['role'], NavTab[]> = {
-  ADMIN: ['dashboard', 'production-setup', 'attendance', 'reports', 'students', 'clusters', 'reviews', 'cameras', 'rejection-logs', 'schedules', 'whatsapp', 'settings'],
+  ADMIN: ['dashboard', 'production-setup', 'attendance', 'reports', 'students', 'clusters', 'reviews', 'cameras', 'rejection-logs', 'schedules', 'whatsapp', 'sas-lms', 'settings'],
   BK: ['dashboard', 'attendance', 'reports', 'students', 'clusters', 'reviews', 'rejection-logs', 'schedules', 'whatsapp'],
   GURU: ['dashboard', 'attendance', 'reports'],
 };
@@ -922,6 +924,8 @@ export default function App() {
               }}
             />
           )}
+
+          {activeTab === 'sas-lms' && <SasLmsIntegrationView onNotify={notify} />}
 
           {activeTab === 'settings' && (
             <SettingsUsersView

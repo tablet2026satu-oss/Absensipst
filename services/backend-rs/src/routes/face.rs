@@ -1460,10 +1460,32 @@ async fn internal_face_event(
         &JakartaNowParts::now(),
     ) {
         Ok(outcome) => {
+            let is_new_attendance = outcome
+                .http_body
+                .get("deduplicated")
+                .and_then(Value::as_bool)
+                == Some(false);
             for ev in outcome.ws_events {
                 state.broadcast_ws(ev);
             }
             if let Some(pm) = outcome.panggil_meta {
+                if is_new_attendance {
+                    crate::routes::integrations::spawn_sas_attendance_webhook(
+                        &state,
+                        json!({
+                            "student_id": pm.student_id,
+                            "nisn": pm.nisn,
+                            "nama": pm.nama,
+                            "kelas": pm.kelas,
+                            "gate_id": pm.gate_id,
+                            "camera_id": pm.camera_id,
+                            "tipe": pm.tipe,
+                            "status": pm.status,
+                            "similarity": pm.similarity,
+                            "timestamp": pm.timestamp,
+                        }),
+                    );
+                }
                 if state.panggil_cooldown.should_emit_student_recognized(
                     pm.student_id,
                     pm.camera_id,

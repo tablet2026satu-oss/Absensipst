@@ -16,6 +16,7 @@ import {
   LogOut,
   Rocket,
   AlertOctagon,
+  KeyRound,
 } from 'lucide-react';
 import type { User } from '../types';
 
@@ -31,6 +32,7 @@ export type NavTab =
   | 'rejection-logs'
   | 'schedules'
   | 'whatsapp'
+  | 'sas-lms'
   | 'settings';
 
 interface SidebarProps {
@@ -83,6 +85,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     { id: 'rejection-logs', label: 'Log Penolakan Wajah', icon: <AlertOctagon className="w-4 h-4" />, roles: ['ADMIN', 'BK'] },
     { id: 'schedules', label: 'Jadwal & Exception', icon: <CalendarClock className="w-4 h-4" />, roles: ['ADMIN', 'BK'] },
     { id: 'whatsapp', label: 'WhatsApp Gateway', icon: <MessageSquare className="w-4 h-4" />, roles: ['ADMIN', 'BK'] },
+    { id: 'sas-lms', label: 'Integrasi SAS LMS', icon: <KeyRound className="w-4 h-4" />, roles: ['ADMIN'] },
     { id: 'settings', label: 'Pengaturan & User', icon: <Settings className="w-4 h-4" />, count: unreadNotificationsCount, roles: ['ADMIN'] },
   ];
 
