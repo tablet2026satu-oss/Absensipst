@@ -644,10 +644,16 @@ mod tests {
         assert_eq!(unread_count, 0);
 
         // 4. Guest lookup: CAPTCHA salah (400), tidak cocok (404), valid (200), dan rate limit 10/jam (429)
-        let today_month: String = JakartaNowParts::now().date_str.chars().take(7).collect();
+        let now_parts = JakartaNowParts::now();
+        let today_month: String = now_parts.date_str.chars().take(7).collect();
+        let guest_sample_date = if now_parts.date_str.ends_with("-10") {
+            format!("{today_month}-09")
+        } else {
+            format!("{today_month}-10")
+        };
         db.override_daily_attendance(
             stu.id,
-            &format!("{today_month}-10"),
+            &guest_sample_date,
             "HADIR",
             true,
             Some("Hadir tepat waktu".to_string()),
@@ -819,7 +825,7 @@ mod tests {
         assert_eq!(hello["camera_id"], cam1.id.to_string());
 
         // Trigger simulate-recognition via HTTP -> harus mengirim attendance_updated + student_recognized ke WS
-        let (st, _) = read_json(
+        let (st, sim_body) = read_json(
             app.oneshot(
                 Request::post("/api/simulate-recognition")
                     .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
@@ -842,6 +848,7 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::OK);
+        assert_eq!(sim_body["deduplicated"], false);
 
         let ev1 = read_ws_text_frame(&mut ws_stream, &mut leftover).await;
         let ev2 = read_ws_text_frame(&mut ws_stream, &mut leftover).await;
