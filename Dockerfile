@@ -56,7 +56,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     TZ=Asia/Jakarta \
     HOST=0.0.0.0 \
     RUST_BACKEND_PORT=80 \
-    RUST_LOG=absensi_backend_rs=info \
+    RUST_LOG=absensi_backend_rs=info,face_service_rs=info \
     DATA_DIR=/app/data \
     DATA_MAX_BYTES_GB=20 \
     OV_CACHE_DIR=/app/data/ov_cache \
@@ -96,8 +96,8 @@ RUN ARCH="$(uname -m)"; \
     if [ "$ARCH" = "x86_64" ] || [ "$ARCH" = "amd64" ]; then \
       (curl -fsSL https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB \
         | gpg --dearmor -o /usr/share/keyrings/openvino-archive-keyring.gpg \
-      && echo "deb [signed-by=/usr/share/keyrings/openvino-archive-keyring.gpg] https://apt.repos.intel.com/openvino/2024 ubuntu22 main" \
-        > /etc/apt/sources.list.d/intel-openvino-2024.list \
+      && echo "deb [signed-by=/usr/share/keyrings/openvino-archive-keyring.gpg] https://apt.repos.intel.com/openvino/2025 ubuntu22 main" \
+        > /etc/apt/sources.list.d/intel-openvino-2025.list \
       && apt-get update \
       && apt-get install -y --no-install-recommends openvino-libraries-dev \
       && ldconfig \

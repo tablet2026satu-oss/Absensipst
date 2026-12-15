@@ -188,7 +188,7 @@ impl GalleryIndex {
 
         let index = Index::new(&opts).map_err(|e| anyhow::anyhow!("USearch init error: {e}"))?;
         index
-            .reserve(20_000)
+            .reserve(2_048)
             .map_err(|e| anyhow::anyhow!("USearch reserve error: {e}"))?;
 
         Ok(Self {
@@ -205,7 +205,7 @@ impl GalleryIndex {
             .reset()
             .map_err(|e| anyhow::anyhow!("USearch reset error: {e}"))?;
         index
-            .reserve(gallery.len().max(20_000))
+            .reserve(gallery.len().max(2_048))
             .map_err(|e| anyhow::anyhow!("USearch reserve error: {e}"))?;
         map.clear();
         self.next_key.store(1, Ordering::Relaxed);

@@ -180,8 +180,8 @@ pub fn next_ffmpeg_timeout_flag(current_flag: &str, stderr_txt: &str) -> Option<
         return None;
     }
     match current_flag {
-        "-stimeout" => Some("-timeout"),
         "-timeout" => Some("-rw_timeout"),
+        "-rw_timeout" => Some("-stimeout"),
         _ => None,
     }
 }
@@ -290,7 +290,8 @@ pub async fn run_retina_h264_session(
     tracing::info!("Camera #{cam_id}: terhubung via Rust Retina (H.264)");
 
     let min_interval = Duration::from_secs_f64(1.0 / (fps.clamp(1, 15) as f64));
-    let mut last_emit: Option<Instant> = None;
+    let jitter_slack = (min_interval / 3).min(Duration::from_millis(25));
+    let mut next_emit_at: Option<Instant> = None;
     let mut seen_keyframe = false;
     let mut skipped_before_keyframe: u32 = 0;
     let mut sent_extradata = false;
@@ -334,9 +335,10 @@ pub async fn run_retina_h264_session(
                 }
 
                 let now = Instant::now();
-                let should_emit = last_emit
-                    .map(|prev| now.duration_since(prev) >= min_interval)
+                let due_for_emit = next_emit_at
+                    .map(|due| now + jitter_slack >= due)
                     .unwrap_or(true);
+                let should_emit = due_for_emit && frame_tx.capacity() > 0;
 
                 let extradata_annex_b = if !sent_extradata || pending_new_params {
                     sent_extradata = true;
@@ -403,7 +405,14 @@ pub async fn run_retina_h264_session(
                         decode_errors += err_cnt;
 
                         if let Some(rgb) = maybe_rgb {
-                            last_emit = Some(now);
+                            let next_due = match next_emit_at {
+                                Some(prev_due) => {
+                                    let cand = prev_due + min_interval;
+                                    if cand > now { cand } else { now + min_interval }
+                                }
+                                None => now + min_interval,
+                            };
+                            next_emit_at = Some(next_due);
                             if let Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) =
                                 frame_tx.try_send(Arc::new(rgb))
                             {
@@ -455,7 +464,7 @@ pub async fn run_ffmpeg_rtsp_session(
         format!("fps={fps_clamped}")
     };
 
-    let mut timeout_flag = "-stimeout".to_string();
+    let mut timeout_flag = "-timeout".to_string();
     let mut use_hwaccel = hwaccel.map(|s| s.to_string());
 
     for _attempt in 0..4 {
@@ -575,6 +584,9 @@ pub async fn run_ffmpeg_rtsp_session(
                             let jpegs = extract_jpeg_frames_from_chunk(&mut jpeg_buf, &read_buf[..n]);
                             for jpg in jpegs {
                                 got_any_frame = true;
+                                if frame_tx.capacity() == 0 {
+                                    continue;
+                                }
                                 let rgb_res = tokio::task::spawn_blocking(move || {
                                     image::load_from_memory_with_format(&jpg, ImageFormat::Jpeg)
                                         .ok()
@@ -712,15 +724,15 @@ mod tests {
         assert!(buf.is_empty());
 
         assert_eq!(
-            next_ffmpeg_timeout_flag("-stimeout", "Option stimeout not found."),
-            Some("-timeout")
-        );
-        assert_eq!(
             next_ffmpeg_timeout_flag("-timeout", "Unrecognized option 'timeout'."),
             Some("-rw_timeout")
         );
         assert_eq!(
             next_ffmpeg_timeout_flag("-rw_timeout", "Unrecognized option 'rw_timeout'."),
+            Some("-stimeout")
+        );
+        assert_eq!(
+            next_ffmpeg_timeout_flag("-stimeout", "Option stimeout not found."),
             None
         );
     }

@@ -226,7 +226,12 @@ impl ScrfdDetector {
         let (orig_w, orig_h) = (img.width() as f32, img.height() as f32);
         let (new_w, new_h, det_scale) = compute_letterbox_params(img.width(), img.height(), sz);
 
-        let resized = image::imageops::resize(img, new_w, new_h, FilterType::Triangle);
+        let filter = if !from_roi && img.width() >= sz * 2 {
+            FilterType::Nearest
+        } else {
+            FilterType::Triangle
+        };
+        let resized = image::imageops::resize(img, new_w, new_h, filter);
         let input = fill_scrfd_letterbox_input(&resized, sz);
 
         let raw_outputs = self.infer_raw(&input, sz)?;

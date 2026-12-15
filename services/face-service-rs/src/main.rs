@@ -62,6 +62,18 @@ impl PipelinePool {
         }
     }
 
+    async fn acquire_session(&self) -> tokio::sync::OwnedMutexGuard<FacePipeline> {
+        let n = self.sessions.len();
+        let start = self.next.fetch_add(1, Ordering::Relaxed) % n;
+        for offset in 0..n {
+            let idx = (start + offset) % n;
+            if let Ok(guard) = Arc::clone(&self.sessions[idx]).try_lock_owned() {
+                return guard;
+            }
+        }
+        Arc::clone(&self.sessions[start]).lock_owned().await
+    }
+
     async fn analyze(
         &self,
         rgb: &RgbImage,
@@ -72,8 +84,7 @@ impl PipelinePool {
         GateDropStats,
         Vec<PipelineRejectionEvent>,
     )> {
-        let idx = self.next.fetch_add(1, Ordering::Relaxed) % self.sessions.len();
-        let mut pipe = Arc::clone(&self.sessions[idx]).lock_owned().await;
+        let mut pipe = self.acquire_session().await;
         let img_owned = rgb.clone();
         let cfg_owned = cfg.clone();
         tokio::task::spawn_blocking(move || {
@@ -104,8 +115,7 @@ impl PipelinePool {
         bool,
         Vec<PipelineRejectionEvent>,
     )> {
-        let idx = self.next.fetch_add(1, Ordering::Relaxed) % self.sessions.len();
-        let mut pipe = Arc::clone(&self.sessions[idx]).lock_owned().await;
+        let mut pipe = self.acquire_session().await;
         let img_owned = Arc::clone(rgb);
         let cfg_owned = cfg.clone();
         let rois_owned = active_rois.to_vec();
@@ -351,11 +361,11 @@ fn has_idle_motion(prev: &[u8; LUMA_GRID_LEN], cur: &[u8; LUMA_GRID_LEN]) -> boo
     for i in 0..LUMA_GRID_LEN {
         let d = prev[i].abs_diff(cur[i]);
         diff_sum += d as u64;
-        if d >= 16 {
+        if d >= 20 {
             changed_cells += 1;
         }
     }
-    (diff_sum * 1000 >= (LUMA_GRID_LEN as u64) * 255 * 5) || changed_cells >= 12
+    (diff_sum * 1000 >= (LUMA_GRID_LEN as u64) * 255 * 22) || changed_cells >= 28
 }
 
 fn evaluate_hnsw_match(
@@ -432,6 +442,8 @@ struct CameraWorkerMetrics {
     last_hb_sec: f64,
     last_fps_log_sec: f64,
     last_fps_frames: u64,
+    scrfd_runs_10s: u64,
+    motion_hits_10s: u64,
     last_stats_flush_sec: f64,
     last_drop_log_sec: f64,
     last_debug_png_sec: f64,
@@ -465,6 +477,8 @@ impl CameraWorkerMetrics {
             last_hb_sec: 0.0,
             last_fps_log_sec: now_sec,
             last_fps_frames: 0,
+            scrfd_runs_10s: 0,
+            motion_hits_10s: 0,
             last_stats_flush_sec: now_sec,
             last_drop_log_sec: 0.0,
             last_debug_png_sec: 0.0,
@@ -1483,6 +1497,49 @@ async fn flush_exited_tracks(
     }
 }
 
+#[derive(Clone, Copy)]
+struct RuntimeCameraKnobs {
+    student_cooldown_sec: f64,
+    anon_cooldown_sec: f64,
+    scrfd_interval: u64,
+    discovery_interval: u64,
+    track_ttl: f64,
+    idle_heartbeat_sec: f64,
+    roi_half_w: f32,
+    roi_half_h: f32,
+}
+
+fn runtime_camera_knobs() -> &'static RuntimeCameraKnobs {
+    static KNOBS: std::sync::OnceLock<RuntimeCameraKnobs> = std::sync::OnceLock::new();
+    KNOBS.get_or_init(|| RuntimeCameraKnobs {
+        student_cooldown_sec: env_f64("STUDENT_TRACK_COOLDOWN_SEC")
+            .unwrap_or(DEFAULT_STUDENT_COOLDOWN_SEC)
+            .clamp(3.0, 60.0),
+        anon_cooldown_sec: env_f64("ANON_TRACK_COOLDOWN_SEC")
+            .unwrap_or(DEFAULT_ANON_COOLDOWN_SEC)
+            .clamp(1.0, 30.0),
+        scrfd_interval: std::env::var("SCRFD_FRAME_INTERVAL")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(3)
+            .clamp(1, 8),
+        discovery_interval: std::env::var("SCRFD_ACTIVE_DISCOVERY_INTERVAL")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(15),
+        track_ttl: env_f64("TRACKER_TTL_SEC").unwrap_or(1.0).clamp(0.6, 2.0),
+        idle_heartbeat_sec: env_f64("SCRFD_IDLE_HEARTBEAT_SEC")
+            .unwrap_or(2.5)
+            .clamp(0.4, 5.0),
+        roi_half_w: env_f32("SCRFD_ROI_HALF_W")
+            .unwrap_or(300.0)
+            .clamp(160.0, 640.0),
+        roi_half_h: env_f32("SCRFD_ROI_HALF_H")
+            .unwrap_or(400.0)
+            .clamp(180.0, 720.0),
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn process_camera_rgb_frame(
     state: &AppState,
@@ -1513,15 +1570,20 @@ async fn process_camera_rgb_frame(
         let delta_frames = metrics.frames_decoded.saturating_sub(metrics.last_fps_frames);
         let eff_fps = (delta_frames as f64) / dt_fps.max(0.1);
         metrics.measured_fps = eff_fps;
-        tracing::info!(
-            "Camera #{cam_id}: effective_fps={eff_fps:.2} ({}x{}, frames_decoded_10s={delta_frames}, total_decoded={}, detector={}, runtime={}, active_tracks={})",
-            rgb.width(),
-            rgb.height(),
-            metrics.frames_decoded,
-            state.detector_name,
-            state.detector_runtime,
-            if tracker.has_active_tracks() { "active" } else { "idle" }
-        );
+        let scrfd_10s = std::mem::replace(&mut metrics.scrfd_runs_10s, 0);
+        let motion_10s = std::mem::replace(&mut metrics.motion_hits_10s, 0);
+        let should_log = metrics.last_fps_frames == 0 || ((now_sec as u64) / 60 != (metrics.last_fps_log_sec as u64) / 60);
+        if should_log {
+            tracing::info!(
+                "Camera #{cam_id}: effective_fps={eff_fps:.2} ({}x{}, frames_decoded_10s={delta_frames}, scrfd_10s={scrfd_10s}, motion_10s={motion_10s}, total_decoded={}, detector={}, runtime={}, active_tracks={})",
+                rgb.width(),
+                rgb.height(),
+                metrics.frames_decoded,
+                state.detector_name,
+                state.detector_runtime,
+                if tracker.has_active_tracks() { "active" } else { "idle" }
+            );
+        }
         metrics.last_fps_log_sec = now_sec;
         metrics.last_fps_frames = metrics.frames_decoded;
     }
@@ -1548,24 +1610,14 @@ async fn process_camera_rgb_frame(
         cfg.max_face_size = 0.0;
     }
 
-    let student_cooldown_sec = env_f64("STUDENT_TRACK_COOLDOWN_SEC")
-        .unwrap_or(DEFAULT_STUDENT_COOLDOWN_SEC)
-        .clamp(3.0, 60.0);
-    let anon_cooldown_sec = env_f64("ANON_TRACK_COOLDOWN_SEC")
-        .unwrap_or(DEFAULT_ANON_COOLDOWN_SEC)
-        .clamp(1.0, 30.0);
-    let scrfd_interval = std::env::var("SCRFD_FRAME_INTERVAL")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(2)
-        .clamp(1, 4);
-    let discovery_interval = std::env::var("SCRFD_ACTIVE_DISCOVERY_INTERVAL")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(8);
+    let knobs = runtime_camera_knobs();
+    let student_cooldown_sec = knobs.student_cooldown_sec;
+    let anon_cooldown_sec = knobs.anon_cooldown_sec;
+    let scrfd_interval = knobs.scrfd_interval;
+    let discovery_interval = knobs.discovery_interval;
 
     let url = state.backend_url.read().await.clone();
-    let track_ttl = env_f64("TRACKER_TTL_SEC").unwrap_or(1.0).clamp(0.6, 2.0);
+    let track_ttl = knobs.track_ttl;
 
     // Tier 1: Update & prediksi posisi ByteTrack tiap frame (~1-2ms) + flush tracklet yang keluar
     let (active_preds, exited_on_tick) = tracker.predict_and_expire(now_sec, Some(track_ttl));
@@ -1589,9 +1641,7 @@ async fn process_camera_rgb_frame(
         .await;
     }
 
-    let idle_heartbeat_sec = env_f64("SCRFD_IDLE_HEARTBEAT_SEC")
-        .unwrap_or(1.0)
-        .clamp(0.4, 5.0);
+    let idle_heartbeat_sec = knobs.idle_heartbeat_sec;
     let cur_luma = compute_luma_grid_signature(rgb);
     let motion_detected = metrics
         .last_idle_luma
@@ -1599,6 +1649,9 @@ async fn process_camera_rgb_frame(
         .map(|prev| has_idle_motion(prev, &cur_luma))
         .unwrap_or(true);
     metrics.last_idle_luma = Some(cur_luma);
+    if motion_detected {
+        metrics.motion_hits_10s += 1;
+    }
 
     let needs_roi_refine = active_preds.iter().any(|(_, _, refine)| *refine);
     let discovery_due = if active_preds.is_empty() {
@@ -1625,6 +1678,7 @@ async fn process_camera_rgb_frame(
         }
         return;
     }
+    metrics.scrfd_runs_10s += 1;
 
     let run_full_scan = active_preds.is_empty()
         || (!needs_roi_refine && discovery_interval > 0 && (metrics.frame_seq % discovery_interval == 0));
@@ -1632,8 +1686,8 @@ async fn process_camera_rgb_frame(
         metrics.last_discovery_sec = now_sec;
     }
 
-    let roi_half_w = env_f32("SCRFD_ROI_HALF_W").unwrap_or(300.0).clamp(160.0, 640.0);
-    let roi_half_h = env_f32("SCRFD_ROI_HALF_H").unwrap_or(400.0).clamp(180.0, 720.0);
+    let roi_half_w = knobs.roi_half_w;
+    let roi_half_h = knobs.roi_half_h;
 
     let active_rois: Vec<RoiTarget> = if run_full_scan {
         Vec::new()
@@ -2114,8 +2168,10 @@ async fn run_rtsp_camera_worker(
     let client = state.http_client.clone();
     let mut metrics = CameraWorkerMetrics::new(now_epoch_sec());
     let mut use_ffmpeg = false;
+    let mut consecutive_reconnects: u32 = 0;
 
     while !*stop_rx.borrow() {
+        let session_frames_before = metrics.frames_decoded;
         let s_raw = state.settings_raw.read().await.clone();
         let req_cap_w = cam.capture_max_width.unwrap_or(s_raw.capture_max_width);
         let ingest_mode = if use_ffmpeg {
@@ -2188,6 +2244,9 @@ async fn run_rtsp_camera_worker(
         let outcome = producer_handle.await.unwrap_or_else(|e| {
             rtsp::RetinaOutcome::Reconnect(format!("RTSP ingest worker panic: {e}"))
         });
+        if metrics.frames_decoded > session_frames_before.saturating_add(5) {
+            consecutive_reconnects = 0;
+        }
 
         match outcome {
             rtsp::RetinaOutcome::Stopped => return,
@@ -2202,15 +2261,22 @@ async fn run_rtsp_camera_worker(
                 }
             }
             rtsp::RetinaOutcome::Reconnect(reason) => {
+                let backoff_sec = match consecutive_reconnects {
+                    0 => 4,
+                    1 => 8,
+                    2 => 15,
+                    _ => 30,
+                };
+                consecutive_reconnects = consecutive_reconnects.saturating_add(1);
                 tracing::warn!(
-                    "Camera #{cam_id} ({ingest_mode}): {reason}; reconnect dalam 4 detik..."
+                    "Camera #{cam_id} ({ingest_mode}): {reason}; reconnect dalam {backoff_sec} detik..."
                 );
                 metrics.watchdog_restarts += 1;
                 send_camera_offline_heartbeat(&state, &client, cam_id, &reason).await;
                 metrics.last_hb_sec = 0.0;
                 tokio::select! {
                     _ = async { drop(stop_rx.wait_for(|v| *v).await); } => return,
-                    _ = tokio::time::sleep(Duration::from_secs(4)) => {}
+                    _ = tokio::time::sleep(Duration::from_secs(backoff_sec)) => {}
                 }
             }
             rtsp::RetinaOutcome::UnsupportedCodec(reason) => {
@@ -2600,9 +2666,7 @@ fn main() -> anyhow::Result<()> {
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or_else(|| {
-            if phys_cores >= 8 {
-                3
-            } else if phys_cores >= 4 {
+            if phys_cores >= 4 {
                 2
             } else {
                 1

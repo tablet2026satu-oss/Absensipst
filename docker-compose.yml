@@ -8,6 +8,11 @@ services:
     restart: unless-stopped
     ports:
       - "${BIND_HOST:-0.0.0.0}:${HOST_PORT:-3080}:${RUST_BACKEND_PORT:-80}"
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
     dns:
       - 1.1.1.1
       - 8.8.8.8
@@ -21,7 +26,7 @@ services:
       TZ: ${TZ:-Asia/Jakarta}
       HOST: ${HOST:-0.0.0.0}
       RUST_BACKEND_PORT: ${RUST_BACKEND_PORT:-80}
-      RUST_LOG: ${RUST_LOG:-absensi_backend_rs=info}
+      RUST_LOG: ${RUST_LOG:-absensi_backend_rs=info,face_service_rs=info}
       DATA_DIR: ${DATA_DIR:-/app/data}
       DATA_MAX_BYTES_GB: ${DATA_MAX_BYTES_GB:-20}
       WA_STORAGE_DIR: ${WA_STORAGE_DIR:-/app/storage}
@@ -41,14 +46,15 @@ services:
       MEDIAPIPE_LANDMARK_ONNX: ${MEDIAPIPE_LANDMARK_ONNX:-/app/models/mediapipe_arcface/face_landmark_192.onnx}
       ARCFACE_ONNX: ${ARCFACE_ONNX:-/app/models/mediapipe_arcface/w600k_r50.onnx}
       OMP_NUM_THREADS: ${OMP_NUM_THREADS:-2}
+      OMP_WAIT_POLICY: ${OMP_WAIT_POLICY:-PASSIVE}
       OPENBLAS_NUM_THREADS: ${OPENBLAS_NUM_THREADS:-1}
       MKL_NUM_THREADS: ${MKL_NUM_THREADS:-2}
       FACE_PIPELINE_POOL_SIZE: ${FACE_PIPELINE_POOL_SIZE:-}
-      FACE_INTRA_THREADS: ${FACE_INTRA_THREADS:-}
+      FACE_INTRA_THREADS: ${FACE_INTRA_THREADS:-2}
       FACE_MAX_BLOCKING_THREADS: ${FACE_MAX_BLOCKING_THREADS:-}
       FACE_TOKIO_WORKERS: ${FACE_TOKIO_WORKERS:-}
-      SCRFD_FRAME_INTERVAL: ${SCRFD_FRAME_INTERVAL:-2}
-      SCRFD_ACTIVE_DISCOVERY_INTERVAL: ${SCRFD_ACTIVE_DISCOVERY_INTERVAL:-8}
+      SCRFD_FRAME_INTERVAL: ${SCRFD_FRAME_INTERVAL:-3}
+      SCRFD_ACTIVE_DISCOVERY_INTERVAL: ${SCRFD_ACTIVE_DISCOVERY_INTERVAL:-15}
       PIPER_BIN: ${PIPER_BIN:-/usr/local/piper/piper}
       PIPER_MODEL: ${PIPER_MODEL:-/app/models/piper/id_ID-news_tts-medium.onnx}
     volumes:

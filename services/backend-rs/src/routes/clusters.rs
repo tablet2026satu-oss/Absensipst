@@ -646,6 +646,9 @@ pub async fn run_nightly_reembed_and_merge(
             if st.status == "LULUS" {
                 continue;
             }
+            if !force && st.embedding.as_ref().is_some_and(|e| e.len() == EXPECTED_ARCFACE_DIMS) {
+                continue;
+            }
             let Some(data_url) =
                 read_local_photo_as_data_url(&state.config.data_dir, &app_root, st.foto_ref.as_deref())
             else {
@@ -679,9 +682,15 @@ pub async fn run_nightly_reembed_and_merge(
             if cl.status != "PENDING" && cl.status != "READY" {
                 continue;
             }
+            if !force && cl.best_embedding.len() == EXPECTED_ARCFACE_DIMS && cl.centroid.len() == EXPECTED_ARCFACE_DIMS {
+                continue;
+            }
             let mut next_cl = cl.clone();
             let mut changed = false;
             for h in &mut next_cl.hit_snapshots {
+                if !force && (h.has_embedding == Some(true) || h.embedding.as_ref().is_some_and(|e| e.len() == EXPECTED_ARCFACE_DIMS)) {
+                    continue;
+                }
                 let Some(data_url) = read_local_photo_as_data_url(
                     &state.config.data_dir,
                     &app_root,
@@ -717,11 +726,16 @@ pub async fn run_nightly_reembed_and_merge(
                     }
                 }
             }
-            if let Some(best_url) = read_local_photo_as_data_url(
-                &state.config.data_dir,
-                &app_root,
-                Some(&next_cl.best_snapshot_path),
-            ) {
+            let need_best_embed = force || next_cl.best_embedding.len() != EXPECTED_ARCFACE_DIMS;
+            if let Some(best_url) = if need_best_embed {
+                read_local_photo_as_data_url(
+                    &state.config.data_dir,
+                    &app_root,
+                    Some(&next_cl.best_snapshot_path),
+                )
+            } else {
+                None
+            } {
                 if let FaceServiceResult::Ok(data) = call_face_service_post(
                     state,
                     "/embed",
