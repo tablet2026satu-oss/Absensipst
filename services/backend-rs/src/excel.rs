@@ -39,6 +39,11 @@ impl ImportCell {
     }
 }
 
+pub fn clean_excel_code(raw: &str) -> String {
+    let trimmed = raw.trim();
+    trimmed.strip_prefix('\'').unwrap_or(trimmed).trim().to_string()
+}
+
 pub fn normalize_header(raw: &str) -> String {
     let upper = raw.trim().to_ascii_uppercase();
     let mut out = String::with_capacity(upper.len());
@@ -58,11 +63,9 @@ pub fn normalize_header(raw: &str) -> String {
 pub fn normalize_excel_birth_date(cell: &ImportCell) -> Option<String> {
     match cell {
         ImportCell::Empty => None,
-        ImportCell::DateYmd(ymd) => {
-            NaiveDate::parse_from_str(ymd.trim(), "%Y-%m-%d")
-                .ok()
-                .map(|d| d.format("%Y-%m-%d").to_string())
-        }
+        ImportCell::DateYmd(ymd) => NaiveDate::parse_from_str(ymd.trim(), "%Y-%m-%d")
+            .ok()
+            .map(|d| d.format("%Y-%m-%d").to_string()),
         ImportCell::Number(val) => serial_to_ymd(*val),
         ImportCell::Text(raw) => parse_birth_date_str(raw),
     }
@@ -73,40 +76,38 @@ fn serial_to_ymd(raw: f64) -> Option<String> {
         return None;
     }
     let utc_ms = ((raw - 25569.0) * 86_400_000.0).round() as i64;
-    DateTime::from_timestamp_millis(utc_ms)
-        .map(|dt| dt.format("%Y-%m-%d").to_string())
+    DateTime::from_timestamp_millis(utc_ms).map(|dt| dt.format("%Y-%m-%d").to_string())
+}
+
+fn month_name_to_num(raw: &str) -> Option<u32> {
+    let clean = raw
+        .trim()
+        .trim_matches(|c: char| !c.is_ascii_alphabetic())
+        .to_ascii_lowercase();
+    match clean.as_str() {
+        "jan" | "januari" | "january" => Some(1),
+        "feb" | "februari" | "february" | "peb" | "pebruari" => Some(2),
+        "mar" | "maret" | "march" => Some(3),
+        "apr" | "april" => Some(4),
+        "mei" | "may" => Some(5),
+        "jun" | "juni" | "june" => Some(6),
+        "jul" | "juli" | "july" => Some(7),
+        "agu" | "agust" | "agustus" | "aug" | "august" => Some(8),
+        "sep" | "sept" | "september" => Some(9),
+        "okt" | "oktober" | "oct" | "october" => Some(10),
+        "nov" | "november" | "nop" | "nopember" => Some(11),
+        "des" | "desember" | "dec" | "december" => Some(12),
+        _ => None,
+    }
 }
 
 fn parse_birth_date_str(raw: &str) -> Option<String> {
-    let s = raw.trim();
+    let s = clean_excel_code(raw);
     if s.is_empty() {
         return None;
     }
-    if s.len() == 10 && s.as_bytes()[4] == b'-' && s.as_bytes()[7] == b'-' {
-        if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-            return Some(d.format("%Y-%m-%d").to_string());
-        }
-        return None;
-    }
 
-    // DD/MM/YYYY atau D/M/YYYY atau DD-MM-YYYY
-    for sep in ['/', '-'] {
-        let parts: Vec<&str> = s.split(sep).collect();
-        if parts.len() == 3 && parts[2].len() == 4 {
-            if let (Ok(dd), Ok(mm), Ok(yyyy)) = (
-                parts[0].trim().parse::<u32>(),
-                parts[1].trim().parse::<u32>(),
-                parts[2].trim().parse::<i32>(),
-            ) {
-                if let Some(d) = NaiveDate::from_ymd_opt(yyyy, mm, dd) {
-                    return Some(d.format("%Y-%m-%d").to_string());
-                }
-                return None;
-            }
-        }
-    }
-
-    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+    if let Ok(dt) = DateTime::parse_from_rfc3339(&s) {
         return Some(dt.date_naive().format("%Y-%m-%d").to_string());
     }
     if s.len() >= 10 && s.as_bytes().get(10) == Some(&b'T') {
@@ -114,7 +115,86 @@ fn parse_birth_date_str(raw: &str) -> Option<String> {
             return Some(d.format("%Y-%m-%d").to_string());
         }
     }
-    if let Ok(num) = s.parse::<f64>() {
+
+    // Potong suffix jam bila ada timestamp seperti "2009-04-12 00:00:00" atau "12/04/2009 00:00:00"
+    let date_only = if let Some((left, right)) = s.split_once(' ') {
+        let r = right.trim();
+        if r.contains(':') || r.eq_ignore_ascii_case("wib") {
+            left.trim()
+        } else {
+            s.as_str()
+        }
+    } else {
+        s.as_str()
+    };
+
+    // Numeric formats with '/', '-', or '.' separator: YYYY-M-D or D-M-YYYY or D-M-YY
+    for sep in ['/', '-', '.'] {
+        let parts: Vec<&str> = date_only.split(sep).map(str::trim).collect();
+        if parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())) {
+            if parts[0].len() == 4 {
+                if let (Ok(yyyy), Ok(mm), Ok(dd)) = (
+                    parts[0].parse::<i32>(),
+                    parts[1].parse::<u32>(),
+                    parts[2].parse::<u32>(),
+                ) {
+                    if (1950..=2035).contains(&yyyy) {
+                        if let Some(d) = NaiveDate::from_ymd_opt(yyyy, mm, dd) {
+                            return Some(d.format("%Y-%m-%d").to_string());
+                        }
+                    }
+                    return None;
+                }
+            } else if parts[2].len() == 4 {
+                if let (Ok(dd), Ok(mm), Ok(yyyy)) = (
+                    parts[0].parse::<u32>(),
+                    parts[1].parse::<u32>(),
+                    parts[2].parse::<i32>(),
+                ) {
+                    if (1950..=2035).contains(&yyyy) {
+                        if let Some(d) = NaiveDate::from_ymd_opt(yyyy, mm, dd) {
+                            return Some(d.format("%Y-%m-%d").to_string());
+                        }
+                    }
+                    return None;
+                }
+            } else if parts[2].len() == 2 {
+                if let (Ok(dd), Ok(mm), Ok(yy)) = (
+                    parts[0].parse::<u32>(),
+                    parts[1].parse::<u32>(),
+                    parts[2].parse::<i32>(),
+                ) {
+                    let yyyy = if yy >= 50 { 1900 + yy } else { 2000 + yy };
+                    if let Some(d) = NaiveDate::from_ymd_opt(yyyy, mm, dd) {
+                        return Some(d.format("%Y-%m-%d").to_string());
+                    }
+                    return None;
+                }
+            }
+        }
+    }
+
+    // Format nama bulan Indonesia/Inggris: "14 Mei 2009", "14-Agu-2009", "14 Feb 2009"
+    let tokens: Vec<&str> = date_only
+        .split(|c: char| c.is_whitespace() || c == '-' || c == '/' || c == ',')
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.len() == 3 {
+        if let (Ok(dd), Some(mm), Ok(yyyy)) = (
+            tokens[0].parse::<u32>(),
+            month_name_to_num(tokens[1]),
+            tokens[2].parse::<i32>(),
+        ) {
+            if (1950..=2035).contains(&yyyy) {
+                if let Some(d) = NaiveDate::from_ymd_opt(yyyy, mm, dd) {
+                    return Some(d.format("%Y-%m-%d").to_string());
+                }
+            }
+            return None;
+        }
+    }
+
+    if let Ok(num) = date_only.parse::<f64>() {
         if num > 1000.0 {
             return serial_to_ymd(num);
         }
@@ -307,6 +387,95 @@ pub enum ParsedTabular {
     EmptyWorkbook,
 }
 
+fn is_recognized_student_header(normalized: &str) -> bool {
+    matches!(
+        normalized,
+        "NIS"
+            | "NO_INDUK"
+            | "NIPD"
+            | "NOMOR_INDUK"
+            | "NO_INDUK_SISWA"
+            | "NIS_SISWA"
+            | "NISN"
+            | "NO_NISN"
+            | "NOMOR_NISN"
+            | "NAMA"
+            | "NAMA_LENGKAP"
+            | "NAMA_SISWA"
+            | "NAMA_PESERTA_DIDIK"
+            | "PESERTA_DIDIK"
+            | "FULL_NAME"
+            | "NICKNAME"
+            | "PANGGILAN"
+            | "NAMA_PANGGILAN"
+            | "KELAS"
+            | "NAMA_KELAS"
+            | "ROMBEL"
+            | "ROMBONGAN_BELAJAR"
+            | "ROMBEL_SAAT_INI"
+            | "KELAS_ROMBEL"
+            | "KELAS_SAAT_INI"
+            | "TANGGAL_LAHIR"
+            | "TGL_LAHIR"
+            | "LAHIR"
+            | "DOB"
+            | "BIRTH_DATE"
+            | "TGL_LHR"
+            | "WA_ORTU"
+            | "NO_WA"
+            | "NO_WA_ORTU"
+            | "WHATSAPP"
+            | "HP_ORTU"
+            | "NO_HP"
+            | "NO_HP_ORTU"
+            | "NO_TELP"
+            | "TELP_ORTU"
+    )
+}
+
+fn find_header_row_index<'a, I, S>(rows: I) -> (usize, usize)
+where
+    I: Iterator<Item = (usize, S)>,
+    S: Iterator<Item = String>,
+{
+    let mut first_non_empty: Option<usize> = None;
+    let mut best_idx = 0usize;
+    let mut best_score = 0usize;
+    let mut inspected_non_empty = 0usize;
+
+    for (idx, cell_iter) in rows {
+        let norm_cells: Vec<String> = cell_iter.collect();
+        if norm_cells.iter().all(|h| h.is_empty()) {
+            continue;
+        }
+        if first_non_empty.is_none() {
+            first_non_empty = Some(idx);
+        }
+        inspected_non_empty += 1;
+
+        let score = norm_cells
+            .iter()
+            .filter(|h| is_recognized_student_header(h.as_str()))
+            .count();
+        if score > best_score {
+            best_score = score;
+            best_idx = idx;
+            if score >= 3 {
+                break;
+            }
+        }
+        if inspected_non_empty >= 30 {
+            break;
+        }
+    }
+
+    if best_score >= 2 {
+        (best_idx, best_score)
+    } else {
+        (first_non_empty.unwrap_or(0), best_score)
+    }
+}
+
 pub fn parse_tabular_import(bytes: &[u8]) -> Result<ParsedTabular> {
     if bytes.is_empty() {
         return Err(anyhow!("File kosong."));
@@ -315,15 +484,55 @@ pub fn parse_tabular_import(bytes: &[u8]) -> Result<ParsedTabular> {
     // 1. Coba baca sebagai Excel (.xlsx / .xls / .xlsb / .ods) via calamine
     if let Ok(mut workbook) = open_workbook_auto_from_rs(Cursor::new(bytes)) {
         let sheets = workbook.sheet_names();
-        let Some(first_sheet) = sheets.first() else {
+        if sheets.is_empty() {
             return Ok(ParsedTabular::EmptyWorkbook);
-        };
-        let range = workbook
-            .worksheet_range(first_sheet)
-            .map_err(|e| anyhow!("Gagal membaca sheet '{first_sheet}': {e}"))?;
+        }
 
-        let mut rows_iter = range.rows();
-        let Some(header_row) = rows_iter.next() else {
+        let mut selected: Option<(String, calamine::Range<Data>, usize, usize, bool)> = None;
+        for sheet_name in &sheets {
+            let Ok(range) = workbook.worksheet_range(sheet_name) else {
+                continue;
+            };
+            if range.is_empty() {
+                continue;
+            }
+            let (hdr_idx, score) = find_header_row_index(range.rows().enumerate().map(|(i, row)| {
+                (
+                    i,
+                    row.iter()
+                        .map(|c| normalize_header(&calamine_cell_to_import(c).to_trimmed_string()))
+                        .collect::<Vec<_>>()
+                        .into_iter(),
+                )
+            }));
+            let is_preferred_name = matches!(
+                normalize_header(sheet_name).as_str(),
+                "DATA_SISWA" | "SISWA" | "STUDENTS" | "PESERTA_DIDIK"
+            );
+
+            let replace = match &selected {
+                None => true,
+                Some((_, _, _, best_score, best_pref)) => {
+                    if is_preferred_name && score >= 2 && (!*best_pref || score > *best_score) {
+                        true
+                    } else if !*best_pref && score > *best_score && (*best_score < 2 || is_preferred_name) {
+                        true
+                    } else {
+                        false
+                    }
+                }
+            };
+            if replace {
+                selected = Some((sheet_name.clone(), range, hdr_idx, score, is_preferred_name));
+            }
+        }
+
+        let Some((_sheet_name, range, header_idx, _score, _pref)) = selected else {
+            return Ok(ParsedTabular::Ok(Vec::new()));
+        };
+
+        let all_rows: Vec<&[Data]> = range.rows().collect();
+        let Some(header_row) = all_rows.get(header_idx) else {
             return Ok(ParsedTabular::Ok(Vec::new()));
         };
         let headers: Vec<String> = header_row
@@ -332,8 +541,10 @@ pub fn parse_tabular_import(bytes: &[u8]) -> Result<ParsedTabular> {
             .collect();
 
         let mut out = Vec::new();
-        for row in rows_iter {
+        for (offset, row) in all_rows.iter().skip(header_idx + 1).enumerate() {
+            let excel_row_num = header_idx + 1 + offset + 1;
             let mut map = HashMap::new();
+            let mut has_any_value = false;
             for (col_idx, h) in headers.iter().enumerate() {
                 if h.is_empty() {
                     continue;
@@ -342,9 +553,17 @@ pub fn parse_tabular_import(bytes: &[u8]) -> Result<ParsedTabular> {
                     .get(col_idx)
                     .map(calamine_cell_to_import)
                     .unwrap_or(ImportCell::Empty);
-                map.insert(h.clone(), cell);
+                if !cell.is_empty() {
+                    has_any_value = true;
+                    map.insert(h.clone(), cell);
+                } else {
+                    map.entry(h.clone()).or_insert(ImportCell::Empty);
+                }
             }
-            out.push(map);
+            if has_any_value {
+                map.insert("__ROW_NUM".to_string(), ImportCell::Number(excel_row_num as f64));
+                out.push(map);
+            }
         }
         return Ok(ParsedTabular::Ok(out));
     }
@@ -361,13 +580,27 @@ pub fn parse_tabular_import(bytes: &[u8]) -> Result<ParsedTabular> {
     if parsed_rows.is_empty() {
         return Ok(ParsedTabular::Ok(Vec::new()));
     }
-    let headers: Vec<String> = parsed_rows[0]
-        .iter()
-        .map(|h| normalize_header(h))
-        .collect();
+
+    let (header_idx, _) = find_header_row_index(parsed_rows.iter().enumerate().map(|(i, row)| {
+        (
+            i,
+            row.iter()
+                .map(|c| normalize_header(c))
+                .collect::<Vec<_>>()
+                .into_iter(),
+        )
+    }));
+
+    let headers: Vec<String> = parsed_rows
+        .get(header_idx)
+        .map(|row| row.iter().map(|h| normalize_header(h)).collect())
+        .unwrap_or_default();
+
     let mut out = Vec::new();
-    for row in parsed_rows.into_iter().skip(1) {
+    for (offset, row) in parsed_rows.into_iter().skip(header_idx + 1).enumerate() {
+        let csv_row_num = header_idx + 1 + offset + 1;
         let mut map = HashMap::new();
+        let mut has_any_value = false;
         for (idx, h) in headers.iter().enumerate() {
             if h.is_empty() {
                 continue;
@@ -376,11 +609,19 @@ pub fn parse_tabular_import(bytes: &[u8]) -> Result<ParsedTabular> {
             let cell = if val.trim().is_empty() {
                 ImportCell::Empty
             } else {
+                has_any_value = true;
                 ImportCell::Text(val)
             };
-            map.insert(h.clone(), cell);
+            if !cell.is_empty() {
+                map.insert(h.clone(), cell);
+            } else {
+                map.entry(h.clone()).or_insert(ImportCell::Empty);
+            }
         }
-        out.push(map);
+        if has_any_value {
+            map.insert("__ROW_NUM".to_string(), ImportCell::Number(csv_row_num as f64));
+            out.push(map);
+        }
     }
     Ok(ParsedTabular::Ok(out))
 }
@@ -411,24 +652,33 @@ fn calamine_cell_to_import(data: &Data) -> ImportCell {
     }
 }
 
-fn detect_csv_delimiter(first_line: &str) -> char {
-    let mut in_quotes = false;
+fn detect_csv_delimiter(input: &str) -> char {
     let mut commas = 0usize;
     let mut semis = 0usize;
-    for ch in first_line.chars() {
-        match ch {
-            '"' => in_quotes = !in_quotes,
-            ',' if !in_quotes => commas += 1,
-            ';' if !in_quotes => semis += 1,
-            _ => {}
+    let mut tabs = 0usize;
+    for line in input.lines().filter(|l| !l.trim().is_empty()).take(10) {
+        let mut in_quotes = false;
+        for ch in line.chars() {
+            match ch {
+                '"' => in_quotes = !in_quotes,
+                ',' if !in_quotes => commas += 1,
+                ';' if !in_quotes => semis += 1,
+                '\t' if !in_quotes => tabs += 1,
+                _ => {}
+            }
         }
     }
-    if semis > commas { ';' } else { ',' }
+    if tabs > semis && tabs > commas {
+        '\t'
+    } else if semis > commas {
+        ';'
+    } else {
+        ','
+    }
 }
 
 fn parse_csv_rows(input: &str) -> Vec<Vec<String>> {
-    let first_non_empty = input.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-    let delim = detect_csv_delimiter(first_non_empty);
+    let delim = detect_csv_delimiter(input);
 
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut current_row: Vec<String> = Vec::new();
@@ -497,6 +747,26 @@ mod tests {
             normalize_excel_birth_date(&ImportCell::Text("2008-11-23".to_string())).as_deref(),
             Some("2008-11-23")
         );
+        assert_eq!(
+            normalize_excel_birth_date(&ImportCell::Text("2009-04-12 00:00:00".to_string())).as_deref(),
+            Some("2009-04-12")
+        );
+        assert_eq!(
+            normalize_excel_birth_date(&ImportCell::Text("'2009/4/2".to_string())).as_deref(),
+            Some("2009-04-02")
+        );
+        assert_eq!(
+            normalize_excel_birth_date(&ImportCell::Text("14/02/09".to_string())).as_deref(),
+            Some("2009-02-14")
+        );
+        assert_eq!(
+            normalize_excel_birth_date(&ImportCell::Text("14 Mei 2009".to_string())).as_deref(),
+            Some("2009-05-14")
+        );
+        assert_eq!(
+            normalize_excel_birth_date(&ImportCell::Text("14-Agu-2009".to_string())).as_deref(),
+            Some("2009-08-14")
+        );
         // Excel serial 39915 => 2009-04-12
         assert_eq!(
             normalize_excel_birth_date(&ImportCell::Number(39915.0)).as_deref(),
@@ -507,6 +777,7 @@ mod tests {
             None
         );
 
+        assert_eq!(clean_excel_code("'0091234501"), "0091234501");
         assert_eq!(normalize_wa_phone("0812-3456-7890"), "6281234567890");
         assert_eq!(normalize_wa_phone("81298765432"), "6281298765432");
         assert_eq!(normalize_wa_phone("+62 813 111 222"), "62813111222");
@@ -558,8 +829,45 @@ mod tests {
     }
 
     #[test]
-    fn test_csv_semicolon_and_quotes_parsing() {
-        let csv = "\u{feff}NIS;NISN;Nama Lengkap;Kelas;Tanggal Lahir;WA Ortu\n2401;0091;\"Budi, Santoso\";X TKJ 1;15/05/2009;0812345\n";
+    fn test_xlsx_cover_sheet_and_title_rows_above_header() {
+        let mut wb = Workbook::new();
+        let cover = wb.add_worksheet();
+        cover.set_name("Petunjuk").unwrap();
+        cover.write_string(0, 0, "PETUNJUK PENGISIAN").unwrap();
+
+        let ws = wb.add_worksheet();
+        ws.set_name("Data_Siswa").unwrap();
+        ws.write_string(0, 0, "PEMERINTAH PROVINSI").unwrap();
+        ws.write_string(1, 0, "DAFTAR PESERTA DIDIK SMK").unwrap();
+        // Header di baris ke-4 (index 3)
+        ws.write_string(3, 0, "NIPD").unwrap();
+        ws.write_string(3, 1, "NISN").unwrap();
+        ws.write_string(3, 2, "Nama Peserta Didik").unwrap();
+        ws.write_string(3, 3, "Rombel Saat Ini").unwrap();
+        ws.write_string(3, 4, "Tanggal Lahir").unwrap();
+
+        ws.write_string(4, 0, "'250101").unwrap();
+        ws.write_string(4, 1, "'0098811223").unwrap();
+        ws.write_string(4, 2, "Siti Aminah").unwrap();
+        ws.write_string(4, 3, "X TKJ 1").unwrap();
+        ws.write_string(4, 4, "14 Mei 2009").unwrap();
+
+        let bytes = wb.save_to_buffer().unwrap();
+        let ParsedTabular::Ok(rows) = parse_tabular_import(&bytes).unwrap() else {
+            panic!("Expected parsed rows");
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(clean_excel_code(&rows[0].get("NIPD").unwrap().to_trimmed_string()), "250101");
+        assert_eq!(rows[0].get("NAMA_PESERTA_DIDIK").unwrap().to_trimmed_string(), "Siti Aminah");
+        assert_eq!(
+            normalize_excel_birth_date(rows[0].get("TANGGAL_LAHIR").unwrap()).as_deref(),
+            Some("2009-05-14")
+        );
+    }
+
+    #[test]
+    fn test_csv_semicolon_title_rows_and_quotes_parsing() {
+        let csv = "\u{feff}DAFTAR SISWA SMK\n\nNIS;NISN;Nama Lengkap;Kelas;Tanggal Lahir;WA Ortu\n2401;0091;\"Budi, Santoso\";X TKJ 1;15/05/2009;0812345\n";
         let ParsedTabular::Ok(rows) = parse_tabular_import(csv.as_bytes()).unwrap() else {
             panic!("Expected CSV rows");
         };

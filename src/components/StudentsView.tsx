@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Upload, GitCompare, Trash2, UserPlus, FileSpreadsheet, Download, Layers, ZoomIn } from 'lucide-react';
 import type { AcademicTransitionType, AppDatabase, Student, StudentStatus } from '../types';
+import { validateImportFile, parseApiResponseBody } from '../lib/studentImport';
 import { FaceLightboxModal, type FaceGalleryItem } from './FaceLightboxModal';
 
 export interface ExcelTransitionItem {
@@ -85,6 +86,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
   const [markMissingGraduated, setMarkMissingGraduated] = useState(false);
   const [excelLoading, setExcelLoading] = useState(false);
   const [excelResult, setExcelResult] = useState<ExcelImportResult | null>(null);
+  const [excelError, setExcelError] = useState<string | null>(null);
 
   // Jurusan & Kelas form states
   const [jurKode, setJurKode] = useState('');
@@ -221,12 +223,46 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
     setBatchMsg(msg);
   };
 
+  const handleDownloadTemplate = async () => {
+    setExcelError(null);
+    try {
+      const res = await fetch('/api/students/import-template');
+      if (!res.ok) {
+        const rawText = await res.text();
+        const { errorMessage } = parseApiResponseBody(rawText, res.status);
+        setExcelError(errorMessage || 'Gagal mengunduh template Excel.');
+        return;
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'template_import_siswa.xlsx';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch {
+      setExcelError('Gagal mengunduh template Excel. Periksa koneksi server.');
+    }
+  };
+
   const handleExcelUpload = async (file: File | undefined) => {
     if (!file) return;
+    setExcelError(null);
+    const validationErr = validateImportFile({ name: file.name, size: file.size });
+    if (validationErr) {
+      setExcelResult(null);
+      setExcelError(validationErr);
+      return;
+    }
     setExcelLoading(true);
     try {
       const dataUrl = await readAsDataUrl(file);
-      if (!dataUrl) return;
+      if (!dataUrl) {
+        setExcelError('Gagal membaca isi file dari perangkat.');
+        return;
+      }
       const result = await onImportExcel({
         fileBase64: dataUrl,
         filename: file.name,
@@ -234,8 +270,10 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
         markMissingGraduated: updateExisting && markMissingGraduated,
       });
       setExcelResult(result);
-    } catch {
-      // Notifikasi error sudah ditangani oleh apiPost
+    } catch (err) {
+      setExcelResult(null);
+      const msg = err instanceof Error && err.message ? err.message : 'Gagal mengimport file Excel/CSV.';
+      setExcelError(msg);
     } finally {
       setExcelLoading(false);
     }
@@ -553,22 +591,22 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
                 <FileSpreadsheet className="w-4 h-4 text-blue-700" />
                 <h2 className="text-sm font-semibold text-slate-900">Import Data Siswa dari Excel (.xlsx / .xls / .csv)</h2>
               </div>
-              <a
-                href="/api/students/import-template"
-                download="template_import_siswa.xlsx"
+              <button
+                type="button"
+                onClick={handleDownloadTemplate}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md"
               >
                 <Download className="w-3.5 h-3.5" />
                 Download Template (.xlsx)
-              </a>
+              </button>
             </div>
             <p className="text-xs text-slate-600 mb-3">
-              Kolom wajib: <code className="font-mono bg-slate-100 px-1 rounded">NIS</code>, <code className="font-mono bg-slate-100 px-1 rounded">NISN</code>, <code className="font-mono bg-slate-100 px-1 rounded">Nama</code>, <code className="font-mono bg-slate-100 px-1 rounded">Kelas</code>, <code className="font-mono bg-slate-100 px-1 rounded">Tanggal_Lahir</code>. Saat upload ulang Excel tahun ajaran baru, data lama dijadikan acuan untuk mendeteksi <strong>Naik Kelas / Tinggal Kelas</strong> dan <strong>foto wajah lama tetap dipertahankan</strong>.
+              Kolom wajib: <code className="font-mono bg-slate-100 px-1 rounded">Nama</code>, <code className="font-mono bg-slate-100 px-1 rounded">Kelas</code> (atau <code className="font-mono bg-slate-100 px-1 rounded">Rombel</code>), dan minimal salah satu <code className="font-mono bg-slate-100 px-1 rounded">NIS</code> / <code className="font-mono bg-slate-100 px-1 rounded">NISN</code>. Kolom <code className="font-mono bg-slate-100 px-1 rounded">Tanggal_Lahir</code> (opsional) mendukung <code className="font-mono bg-slate-100 px-1 rounded">YYYY-MM-DD</code>, <code className="font-mono bg-slate-100 px-1 rounded">DD/MM/YYYY</code>, atau <code className="font-mono bg-slate-100 px-1 rounded">14 Mei 2009</code>. Foto wajah lama tetap dipertahankan saat pembaruan.
             </p>
             <div className="flex flex-wrap items-center gap-4">
               <input
                 type="file"
-                accept=".xlsx,.xls,.csv"
+                accept=".xlsx,.xls,.xlsb,.ods,.csv,.tsv"
                 aria-label="Upload file Excel siswa"
                 disabled={excelLoading}
                 onChange={(e) => {
@@ -600,11 +638,17 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
               )}
             </div>
             {excelLoading && <p className="mt-3 text-xs text-slate-500">Memproses file Excel...</p>}
+            {excelError && (
+              <div role="alert" className="mt-3 p-3 rounded-md border border-red-200 bg-red-50 text-xs text-red-700 font-medium">
+                {excelError}
+              </div>
+            )}
             {excelResult && (
               <div className="mt-4 p-3.5 rounded-md border border-slate-200 bg-slate-50 text-xs space-y-2">
                 <div className="font-semibold text-slate-900">
                   Hasil Import ({excelResult.total} baris):{' '}
                   <span className="text-emerald-700">{excelResult.imported} baru</span> ·{' '}
+                  <span className="text-sky-700">{excelResult.updated} diperbarui</span> ·{' '}
                   <span className="text-blue-700">{excelResult.promoted ?? 0} naik kelas</span> ·{' '}
                   <span className="text-amber-700">{excelResult.retained ?? 0} tinggal kelas</span> ·{' '}
                   <span className="text-indigo-700">{excelResult.transferred ?? 0} pindah kelas</span> ·{' '}
@@ -639,12 +683,12 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
                   </div>
                 )}
                 {excelResult.errors.length > 0 && (
-                  <ul className="list-disc pl-5 text-red-700 space-y-0.5">
-                    {excelResult.errors.slice(0, 5).map((err, idx) => (
+                  <ul className="max-h-44 overflow-y-auto list-disc pl-5 text-red-700 space-y-0.5 border border-red-100 rounded bg-white p-2">
+                    {excelResult.errors.slice(0, 20).map((err, idx) => (
                       <li key={idx}>{err}</li>
                     ))}
-                    {excelResult.errors.length > 5 && (
-                      <li>...dan {excelResult.errors.length - 5} baris catatan lainnya.</li>
+                    {excelResult.errors.length > 20 && (
+                      <li>...dan {excelResult.errors.length - 20} baris catatan lainnya.</li>
                     )}
                   </ul>
                 )}
@@ -762,8 +806,8 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
                           </div>
                         </td>
                         <td className="py-2 font-mono tabular-nums text-slate-600">
-                          <div>{s.nisn}</div>
-                          <div className="text-[11px] text-slate-400">{s.nis}</div>
+                          <div>{s.nisn || '-'}</div>
+                          <div className="text-[11px] text-slate-400">{s.nis || '-'}</div>
                         </td>
                         <td className="py-2">
                           <div className="font-medium text-slate-900">{s.nama}</div>

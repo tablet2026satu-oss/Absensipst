@@ -18,8 +18,8 @@ use serde_json::{json, Map, Value};
 use crate::{
     config::now_epoch_ms,
     excel::{
-        classify_academic_transition, normalize_excel_birth_date, normalize_student_status,
-        normalize_wa_phone, parse_kelas_hierarchy, ImportCell,
+        classify_academic_transition, clean_excel_code, normalize_excel_birth_date,
+        normalize_student_status, normalize_wa_phone, parse_kelas_hierarchy, ImportCell,
     },
     face_ai::ClusterCentroidIndex,
 };
@@ -1229,12 +1229,13 @@ impl DbPool {
                 nisn: String,
                 nama: String,
                 kelas_id: i64,
+                tanggal_lahir: String,
                 status: String,
                 wa_ortu: String,
             }
             let existing_list: Vec<ExistingStu> = {
                 let mut stmt = tx.prepare(
-                    "SELECT id, nis, nisn, nama, kelas_id, status, wa_ortu FROM students ORDER BY id ASC",
+                    "SELECT id, nis, nisn, nama, kelas_id, tanggal_lahir, status, wa_ortu FROM students ORDER BY id ASC",
                 )?;
                 let collected = stmt
                     .query_map([], |r| {
@@ -1244,8 +1245,9 @@ impl DbPool {
                             nisn: r.get(2)?,
                             nama: r.get(3)?,
                             kelas_id: r.get(4)?,
-                            status: r.get(5)?,
-                            wa_ortu: r.get(6)?,
+                            tanggal_lahir: r.get(5)?,
+                            status: r.get(6)?,
+                            wa_ortu: r.get(7)?,
                         })
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1255,8 +1257,12 @@ impl DbPool {
             let mut existing_by_nis: HashMap<String, usize> = HashMap::new();
             let mut existing_vec = existing_list;
             for (idx, s) in existing_vec.iter().enumerate() {
-                existing_by_nisn.insert(s.nisn.clone(), idx);
-                existing_by_nis.insert(s.nis.clone(), idx);
+                if !s.nisn.trim().is_empty() {
+                    existing_by_nisn.insert(s.nisn.trim().to_string(), idx);
+                }
+                if !s.nis.trim().is_empty() {
+                    existing_by_nis.insert(s.nis.trim().to_string(), idx);
+                }
             }
 
             let mut imported = 0usize;
@@ -1284,43 +1290,119 @@ impl DbPool {
             };
 
             for (i, row) in rows.iter().enumerate() {
-                let row_num = i + 2;
-                let nis = pick_cell(row, &["NIS", "NO_INDUK"]).to_trimmed_string();
-                let nisn = pick_cell(row, &["NISN"]).to_trimmed_string();
-                let nama = pick_cell(row, &["NAMA", "NAMA_LENGKAP", "NAMA_SISWA"])
-                    .to_trimmed_string();
+                let row_num = row
+                    .get("__ROW_NUM")
+                    .and_then(|c| match c {
+                        ImportCell::Number(n) if n.is_finite() && *n >= 1.0 => Some(*n as usize),
+                        _ => None,
+                    })
+                    .unwrap_or(i + 2);
+                let nis = clean_excel_code(
+                    &pick_cell(
+                        row,
+                        &["NIS", "NO_INDUK", "NIPD", "NOMOR_INDUK", "NO_INDUK_SISWA", "NIS_SISWA"],
+                    )
+                    .to_trimmed_string(),
+                );
+                let nisn = clean_excel_code(
+                    &pick_cell(row, &["NISN", "NO_NISN", "NOMOR_NISN"]).to_trimmed_string(),
+                );
+                let nama = pick_cell(
+                    row,
+                    &[
+                        "NAMA",
+                        "NAMA_LENGKAP",
+                        "NAMA_SISWA",
+                        "NAMA_PESERTA_DIDIK",
+                        "PESERTA_DIDIK",
+                        "FULL_NAME",
+                    ],
+                )
+                .to_trimmed_string();
                 let nickname_raw =
                     pick_cell(row, &["NICKNAME", "PANGGILAN", "NAMA_PANGGILAN"])
                         .to_trimmed_string();
-                let kelas_raw =
-                    pick_cell(row, &["KELAS", "NAMA_KELAS", "ROMBEL"]).to_trimmed_string();
-                let tgl_cell = pick_cell(row, &["TANGGAL_LAHIR", "TGL_LAHIR", "LAHIR", "DOB"]);
-                let status_raw =
-                    pick_cell(row, &["STATUS", "STATUS_SISWA"]).to_trimmed_string();
-                let wa_raw = pick_cell(
+                let kelas_raw = pick_cell(
                     row,
-                    &["WA_ORTU", "NO_WA", "WHATSAPP", "HP_ORTU", "NO_HP"],
+                    &[
+                        "KELAS",
+                        "NAMA_KELAS",
+                        "ROMBEL",
+                        "ROMBONGAN_BELAJAR",
+                        "ROMBEL_SAAT_INI",
+                        "KELAS_ROMBEL",
+                        "KELAS_SAAT_INI",
+                    ],
                 )
                 .to_trimmed_string();
+                let tgl_cell = pick_cell(
+                    row,
+                    &["TANGGAL_LAHIR", "TGL_LAHIR", "LAHIR", "DOB", "BIRTH_DATE", "TGL_LHR"],
+                );
+                let status_raw =
+                    pick_cell(row, &["STATUS", "STATUS_SISWA", "KEAKTIFAN"]).to_trimmed_string();
+                let wa_raw = clean_excel_code(
+                    &pick_cell(
+                        row,
+                        &[
+                            "WA_ORTU",
+                            "NO_WA",
+                            "NO_WA_ORTU",
+                            "WHATSAPP",
+                            "HP_ORTU",
+                            "NO_HP",
+                            "NO_HP_ORTU",
+                            "HP",
+                            "NO_TELP",
+                            "TELEPON",
+                            "TELP_ORTU",
+                            "WA",
+                        ],
+                    )
+                    .to_trimmed_string(),
+                );
 
-                if nis.is_empty() && nisn.is_empty() && nama.is_empty() {
+                if nis.is_empty() && nisn.is_empty() && nama.is_empty() && kelas_raw.is_empty() {
                     continue;
                 }
-                if nis.is_empty() || nisn.is_empty() || nama.is_empty() || kelas_raw.is_empty() {
+                if (nis.is_empty() && nisn.is_empty()) || nama.is_empty() || kelas_raw.is_empty() {
                     skipped += 1;
+                    let mut missing = Vec::new();
+                    if nis.is_empty() && nisn.is_empty() {
+                        missing.push("NIS/NISN");
+                    }
+                    if nama.is_empty() {
+                        missing.push("Nama");
+                    }
+                    if kelas_raw.is_empty() {
+                        missing.push("Kelas");
+                    }
+                    let label = if nama.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({nama})")
+                    };
                     errors.push(format!(
-                        "Baris {row_num}: Kolom NIS, NISN, Nama, dan Kelas wajib diisi."
+                        "Baris {row_num}{label}: Kolom wajib belum diisi ({}).",
+                        missing.join(", ")
                     ));
                     continue;
                 }
 
-                let Some(tanggal_lahir) = normalize_excel_birth_date(&tgl_cell) else {
-                    skipped += 1;
-                    errors.push(format!(
-                        "Baris {row_num} ({nama}): Tanggal lahir \"{}\" tidak valid (gunakan YYYY-MM-DD atau DD/MM/YYYY).",
-                        tgl_cell.to_trimmed_string()
-                    ));
-                    continue;
+                let tanggal_lahir_opt = if tgl_cell.is_empty() {
+                    None
+                } else {
+                    match normalize_excel_birth_date(&tgl_cell) {
+                        Some(d) => Some(d),
+                        None => {
+                            skipped += 1;
+                            errors.push(format!(
+                                "Baris {row_num} ({nama}): Tanggal lahir \"{}\" tidak valid (gunakan YYYY-MM-DD, DD/MM/YYYY, atau 14 Mei 2009).",
+                                tgl_cell.to_trimmed_string()
+                            ));
+                            continue;
+                        }
+                    }
                 };
 
                 let (tingkat, jurusan_kode, kelas_clean) = parse_kelas_hierarchy(&kelas_raw);
@@ -1370,25 +1452,44 @@ impl DbPool {
                 };
 
                 let wa_ortu = normalize_wa_phone(&wa_raw);
-                let status = normalize_student_status(&status_raw).to_string();
                 let nickname = if nickname_raw.is_empty() {
                     nama.split(' ').next().unwrap_or(&nama).to_string()
                 } else {
                     nickname_raw
                 };
 
-                let found_idx = existing_by_nisn
-                    .get(&nisn)
-                    .copied()
-                    .or_else(|| existing_by_nis.get(&nis).copied());
+                let found_idx = if !nisn.is_empty() {
+                    existing_by_nisn.get(&nisn).copied()
+                } else {
+                    None
+                }
+                .or_else(|| {
+                    if !nis.is_empty() {
+                        existing_by_nis.get(&nis).copied()
+                    } else {
+                        None
+                    }
+                });
 
                 if let Some(idx) = found_idx {
                     let ex_id = existing_vec[idx].id;
                     let ex_old_kelas_id = existing_vec[idx].kelas_id;
                     let ex_old_wa = existing_vec[idx].wa_ortu.clone();
+                    let ex_old_nis = existing_vec[idx].nis.clone();
+                    let ex_old_nisn = existing_vec[idx].nisn.clone();
+                    let ex_old_dob = existing_vec[idx].tanggal_lahir.clone();
+                    let ex_old_status = existing_vec[idx].status.clone();
                     seen_student_ids.insert(ex_id);
 
                     if update_existing {
+                        let final_nis = if nis.is_empty() { ex_old_nis } else { nis };
+                        let final_nisn = if nisn.is_empty() { ex_old_nisn } else { nisn };
+                        let final_dob = tanggal_lahir_opt.unwrap_or(ex_old_dob);
+                        let final_status = if status_raw.is_empty() {
+                            ex_old_status
+                        } else {
+                            normalize_student_status(&status_raw).to_string()
+                        };
                         let old_kelas_nama = kelas_list
                             .iter()
                             .find(|k| k.id == ex_old_kelas_id)
@@ -1397,7 +1498,7 @@ impl DbPool {
                         let transition = classify_academic_transition(
                             Some(&old_kelas_nama),
                             &kelas_clean,
-                            &status,
+                            &final_status,
                         );
                         match transition {
                             "NAIK_KELAS" => promoted += 1,
@@ -1408,10 +1509,14 @@ impl DbPool {
                         }
                         if transitions.len() < 100 {
                             transitions.push(AcademicTransitionItem {
-                                nisn: nisn.clone(),
+                                nisn: if final_nisn.is_empty() {
+                                    final_nis.clone()
+                                } else {
+                                    final_nisn.clone()
+                                },
                                 nama: nama.clone(),
                                 old_kelas: old_kelas_nama,
-                                new_kelas: if status == "LULUS" {
+                                new_kelas: if final_status == "LULUS" {
                                     "LULUS".to_string()
                                 } else {
                                     kelas_clean.clone()
@@ -1431,35 +1536,53 @@ impl DbPool {
                                  kelas_id = ?5, tanggal_lahir = ?6, status = ?7, wa_ortu = ?8
                              WHERE id = ?9",
                             params![
-                                nis,
-                                nisn,
+                                final_nis,
+                                final_nisn,
                                 nama,
                                 nickname,
                                 kelas_id,
-                                tanggal_lahir,
-                                status,
+                                final_dob,
+                                final_status,
                                 final_wa,
                                 ex_id
                             ],
                         )?;
-                        existing_vec[idx].nis = nis.clone();
-                        existing_vec[idx].nisn = nisn.clone();
+                        existing_vec[idx].nis = final_nis.clone();
+                        existing_vec[idx].nisn = final_nisn.clone();
                         existing_vec[idx].nama = nama.clone();
                         existing_vec[idx].kelas_id = kelas_id;
-                        existing_vec[idx].status = status;
+                        existing_vec[idx].tanggal_lahir = final_dob;
+                        existing_vec[idx].status = final_status;
                         existing_vec[idx].wa_ortu = final_wa;
-                        existing_by_nisn.insert(nisn, idx);
-                        existing_by_nis.insert(nis, idx);
+                        if !final_nisn.is_empty() {
+                            existing_by_nisn.insert(final_nisn, idx);
+                        }
+                        if !final_nis.is_empty() {
+                            existing_by_nis.insert(final_nis, idx);
+                        }
                         recent_names.push(nickname);
                         updated += 1;
                     } else {
                         skipped += 1;
+                        let id_desc = match (nisn.is_empty(), nis.is_empty()) {
+                            (false, false) => format!("NISN {nisn} / NIS {nis}"),
+                            (false, true) => format!("NISN {nisn}"),
+                            (true, false) => format!("NIS {nis}"),
+                            (true, true) => "ID".to_string(),
+                        };
                         errors.push(format!(
-                            "Baris {row_num} ({nama}): NISN {nisn} / NIS {nis} sudah terdaftar."
+                            "Baris {row_num} ({nama}): {id_desc} sudah terdaftar."
                         ));
                     }
                     continue;
                 }
+
+                let tanggal_lahir = tanggal_lahir_opt.unwrap_or_else(|| "2008-01-01".to_string());
+                let status = if status_raw.is_empty() {
+                    "AKTIF".to_string()
+                } else {
+                    normalize_student_status(&status_raw).to_string()
+                };
 
                 let new_id = next_student_id;
                 next_student_id += 1;
@@ -1491,13 +1614,24 @@ impl DbPool {
                     nisn: nisn.clone(),
                     nama: nama.clone(),
                     kelas_id,
+                    tanggal_lahir,
                     status,
                     wa_ortu,
                 });
-                existing_by_nisn.insert(nisn, new_idx);
-                existing_by_nis.insert(nis, new_idx);
+                if !nisn.is_empty() {
+                    existing_by_nisn.insert(nisn, new_idx);
+                }
+                if !nis.is_empty() {
+                    existing_by_nis.insert(nis, new_idx);
+                }
                 recent_names.push(nickname);
                 imported += 1;
+            }
+
+            if !rows.is_empty() && imported == 0 && updated == 0 && skipped == 0 {
+                return Err(DbOpError::BadRequest(
+                    "Kolom wajib (NIS/NISN, Nama, dan Kelas) tidak ditemukan pada file. Gunakan template Excel atau pastikan baris header sesuai.".to_string(),
+                ));
             }
 
             if update_existing && mark_missing_graduated {
@@ -1535,7 +1669,7 @@ impl DbPool {
             let start_slice = recent_names.len().saturating_sub(50);
             ImportExcelSummary {
                 ok: true,
-                total: rows.len(),
+                total: imported + updated + skipped,
                 imported,
                 updated,
                 skipped,

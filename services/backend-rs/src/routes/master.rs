@@ -399,10 +399,10 @@ async fn import_students_excel(
                 "Workbook Excel kosong (tidak ada sheet).",
             );
         }
-        Err(_) => {
+        Err(e) => {
             return json_error(
                 StatusCode::BAD_REQUEST,
-                "Gagal membaca file Excel/CSV. Pastikan format .xlsx, .xls, atau .csv valid.",
+                format!("Gagal membaca file Excel/CSV: {e}"),
             );
         }
     };
@@ -410,7 +410,7 @@ async fn import_students_excel(
     if rows.is_empty() {
         return json_error(
             StatusCode::BAD_REQUEST,
-            "Sheet pertama tidak memiliki baris data siswa.",
+            "File tidak memiliki baris data siswa. Pastikan baris header (NIS/NISN, Nama, Kelas) dan minimal satu baris data terisi.",
         );
     }
 
@@ -961,6 +961,32 @@ mod tests {
         assert_eq!(promo_res["updated"], 1);
         assert_eq!(promo_res["promoted"], 1);
         assert_eq!(promo_res["transitions"][0]["transition"], "NAIK_KELAS");
+
+        // Import CSV bergaya Dapodik dengan judul di atas header, NISN saja (tanpa NIS), tanggal lahir kosong & bulan Indonesia
+        let dapodik_csv = "DAFTAR PESERTA DIDIK\n\nNIPD;NISN;Nama Peserta Didik;Rombel Saat Ini;Tanggal Lahir;No HP Ortu\n;0097766554;Dewi Lestari;X TKR 2;;081277788899\n24099;;Andi Wijaya;X TKR 2;14 Mei 2009;081355544433\n";
+        let dapodik_b64 = BASE64_STD.encode(dapodik_csv.as_bytes());
+        let (st, dap_res) = read_json(
+            app.clone()
+                .oneshot(
+                    Request::post("/api/students/import-excel")
+                        .header(header::AUTHORIZATION, format!("Bearer {bk_tok}"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "fileBase64": dapodik_b64,
+                                "updateExisting": true
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(dap_res["imported"], 2);
+        assert_eq!(dap_res["skipped"], 0);
 
         // 6. Bootstrap + ETag / 304
         let boot_resp = app

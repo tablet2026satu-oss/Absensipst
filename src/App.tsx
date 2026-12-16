@@ -25,6 +25,7 @@ import { ProductionSetupView } from './components/ProductionSetupView';
 import { FaceRejectionLogsView } from './components/FaceRejectionLogsView';
 import { SasLmsIntegrationView } from './components/SasLmsIntegrationView';
 import { shouldPauseBackgroundBootstrap } from './lib/uiRefreshGuard';
+import { formatImportSummaryMessage, parseApiResponseBody } from './lib/studentImport';
 import type {
   AppDatabase,
   AttendanceStatus,
@@ -325,7 +326,8 @@ export default function App() {
     };
   }, [authUser, routeView.mode, fetchBootstrap, fetchWorkerStatus, notify]);
 
-  const apiPost = async (url: string, body: unknown = {}, method: 'POST' | 'PUT' | 'DELETE' = 'POST') => {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const apiPost = async (url: string, body: unknown = {}, method: 'POST' | 'PUT' | 'DELETE' = 'POST'): Promise<any> => {
     const res = await fetch(url, {
       method,
       headers: { 'Content-Type': 'application/json' },
@@ -337,10 +339,12 @@ export default function App() {
       navigateRoute('login');
       throw new Error('Sesi berakhir, silakan login ulang.');
     }
-    const data = await res.json();
-    if (!res.ok) {
-      notify(data.error || 'Terjadi kesalahan permintaan.', 'err');
-      throw new Error(data.error || 'Request failed');
+    const rawText = await res.text();
+    const { data, errorMessage } = parseApiResponseBody(rawText, res.status);
+    if (!res.ok || errorMessage) {
+      const msg = errorMessage || 'Terjadi kesalahan permintaan.';
+      notify(msg, 'err');
+      throw new Error(msg);
     }
     await Promise.all([fetchBootstrap(), fetchWorkerStatus()]);
     return data;
@@ -694,9 +698,8 @@ export default function App() {
               }}
               onImportExcel={async (payload) => {
                 const res = await apiPost('/api/students/import-excel', payload);
-                notify(
-                  `Import Excel selesai: ${res.imported} baru, ${res.promoted ?? 0} naik kelas, ${res.retained ?? 0} tinggal kelas, ${res.graduated ?? 0} lulus.`
-                );
+                const summaryToast = formatImportSummaryMessage(res);
+                notify(summaryToast.text, summaryToast.type);
                 return res;
               }}
               onAddJurusan={async (payload) => {
