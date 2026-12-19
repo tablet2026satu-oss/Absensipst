@@ -1010,7 +1010,7 @@ mod tests {
             .to_string();
         let boot_bytes = boot_resp.into_body().collect().await.unwrap().to_bytes();
         let boot_json: Value = serde_json::from_slice(&boot_bytes).unwrap();
-        assert_eq!(boot_json["students"].as_array().unwrap().len(), 3);
+        assert_eq!(boot_json["students"].as_array().unwrap().len(), 5);
         assert_eq!(boot_json["users"].as_array().unwrap().len(), 3);
         assert!(boot_json["users"][0].get("password_hash").is_none());
 
