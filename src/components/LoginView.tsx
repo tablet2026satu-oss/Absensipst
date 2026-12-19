@@ -61,8 +61,8 @@ export const LoginView: React.FC<LoginViewProps> = ({
               <Lock className="w-4 h-4" />
             </div>
             <div className="min-w-0">
-              <h1 className="text-base font-bold text-slate-900">Login Dashboard Internal</h1>
-              <p className="text-xs text-slate-500 truncate">{schoolName} · Admin, Guru BK &amp; Wali Kelas</p>
+              <h1 className="text-base font-bold text-slate-900">Login Sistem Absensi</h1>
+              <p className="text-xs text-slate-500 truncate">{schoolName} · Admin, Guru BK, Wali Kelas &amp; Display TV</p>
             </div>
           </div>
 
@@ -133,12 +133,12 @@ export const LoginView: React.FC<LoginViewProps> = ({
               disabled={loading}
               className="w-full py-2.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-md disabled:opacity-60 transition-colors"
             >
-              {loading ? 'Memeriksa Sesi...' : 'Masuk ke Dashboard'}
+              {loading ? 'Memeriksa Sesi...' : 'Masuk ke Sistem'}
             </button>
           </form>
 
           <div className="mt-5 pt-4 border-t border-slate-100 text-[11px] text-slate-500">
-            Masuk menggunakan akun Administrator, Guru BK, atau Wali Kelas yang dibuat saat setup awal atau melalui menu Pengaturan User.
+            Masuk menggunakan akun Administrator, Guru BK, Wali Kelas, atau Operator Live Display TV yang dibuat melalui menu Pengaturan User.
           </div>
         </section>
       </div>

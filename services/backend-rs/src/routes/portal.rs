@@ -42,6 +42,8 @@ use crate::{
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/ws", get(ws_handler))
+        .route("/api/display/cameras", get(get_display_cameras))
+        .route("/api/display/state", get(get_display_state))
         .route("/api/kiosk/{cameraId}", get(get_kiosk))
         .route("/api/tts", get(get_tts))
         .route("/api/notifications/read-all", post(notifications_read_all))
@@ -52,6 +54,11 @@ pub fn router() -> Router<AppState> {
 #[derive(Deserialize)]
 struct WsQuery {
     camera_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct DisplayStateQuery {
+    camera_id: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -161,8 +168,37 @@ async fn get_kiosk(State(state): State<AppState>, AxumPath(raw_id): AxumPath<Str
         Ok(val) => Json(val).into_response(),
         Err(e) => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Gagal memuat konfigurasi kiosk: {e}"),
+            format!("Gagal memuat konfigurasi display: {e}"),
         ),
+    }
+}
+
+async fn get_display_cameras(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_auth(&state, &headers, Some(&["ADMIN", "BK", "GURU", "DISPLAY"])) {
+        return resp;
+    }
+    match state.db.get_display_cameras() {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Gagal memuat daftar kamera display: {e}"),
+        ),
+    }
+}
+
+async fn get_display_state(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<DisplayStateQuery>,
+) -> Response {
+    if let Err(resp) = require_auth(&state, &headers, Some(&["ADMIN", "BK", "GURU", "DISPLAY"])) {
+        return resp;
+    }
+    let cid = query.camera_id.unwrap_or(0);
+    let now = JakartaNowParts::now();
+    match state.db.get_display_state(cid, &now.date_str) {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => map_db_err(e),
     }
 }
 
@@ -857,5 +893,212 @@ mod tests {
         assert!(events.contains(&Some("student_recognized")));
 
         srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_display_role_and_camera_isolation() {
+        let (_tmp, _cfg, db, _state, app) = test_app();
+
+        // Setup Admin
+        let (_, init_b) = read_json(
+            app.clone()
+                .oneshot(
+                    Request::post("/api/setup/initialize")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "school_name": "SMK Display Isolation",
+                                "admin_name": "Admin Display",
+                                "admin_email": "admin@disp.sch.id",
+                                "admin_password": "Admin@Disp2026!"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let admin_tok = init_b["token"].as_str().unwrap().to_string();
+
+        // Buat user role DISPLAY lewat /api/users
+        let (st, create_disp) = read_json(
+            app.clone()
+                .oneshot(
+                    Request::post("/api/users")
+                        .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "name": "TV Gerbang Depan",
+                                "email": "display@disp.sch.id",
+                                "password": "Display@2026!",
+                                "role": "DISPLAY"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(create_disp["ok"], true);
+
+        // Login sebagai DISPLAY
+        let (st, login_disp) = read_json(
+            app.clone()
+                .oneshot(
+                    Request::post("/api/auth/login")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "email": "display@disp.sch.id",
+                                "password": "Display@2026!"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(login_disp["user"]["role"], "DISPLAY");
+        let disp_tok = login_disp["token"].as_str().unwrap().to_string();
+
+        // DISPLAY dilarang mengakses endpoint admin (/api/users)
+        let (st, _) = read_json(
+            app.clone()
+                .oneshot(
+                    Request::post("/api/users")
+                        .header(header::AUTHORIZATION, format!("Bearer {disp_tok}"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(json!({}).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // Buat 2 kamera dan 2 siswa, lalu catat event terpisah di Cam 1 & Cam 2
+        let jur = db.create_jurusan("DSP1", "Display Test").unwrap();
+        let kls = db.create_kelas(jur.id, "XI", "XI DSP 1", "PAGI").unwrap();
+        let stu1 = db
+            .create_student("3001", "003001", "Budi CamSatu", "Budi", kls.id, "2008-01-01", "AKTIF", "628111111")
+            .unwrap();
+        let stu2 = db
+            .create_student("3002", "003002", "Rani CamDua", "Rani", kls.id, "2008-02-02", "AKTIF", "628222222")
+            .unwrap();
+        let gate2 = db.create_gate("Gerbang Belakang", "Timur", "BOTH").unwrap();
+        let cam1 = db
+            .create_camera("Kamera Depan", 1, "dummy://cam1", "1920x1080", 5, true, None, None, None, "2026-12-01 07:00:00")
+            .unwrap();
+        let cam2 = db
+            .create_camera("Kamera Belakang", gate2.id, "dummy://cam2", "1920x1080", 5, true, None, None, None, "2026-12-01 07:00:00")
+            .unwrap();
+
+        let _ = read_json(
+            app.clone()
+                .oneshot(
+                    Request::post("/api/simulate-recognition")
+                        .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "camera_id": cam1.id,
+                                "student_id": stu1.id,
+                                "confidence": 0.94,
+                                "simulatedTime": "07:05:00",
+                                "forceCall": true
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+
+        let _ = read_json(
+            app.clone()
+                .oneshot(
+                    Request::post("/api/simulate-recognition")
+                        .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "camera_id": cam2.id,
+                                "student_id": stu2.id,
+                                "confidence": 0.91,
+                                "simulatedTime": "07:06:00",
+                                "forceCall": true
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+
+        let (st, cams_body) = read_json(
+            app.clone()
+                .oneshot(
+                    Request::get("/api/display/cameras")
+                        .header(header::AUTHORIZATION, format!("Bearer {disp_tok}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(cams_body["cameras"].as_array().unwrap().len(), 2);
+
+        let (st, state_cam1) = read_json(
+            app.clone()
+                .oneshot(
+                    Request::get(format!("/api/display/state?camera_id={}", cam1.id))
+                        .header(header::AUTHORIZATION, format!("Bearer {disp_tok}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(state_cam1["camera"]["id"], cam1.id);
+        let matches1 = state_cam1["recent_matches"].as_array().unwrap();
+        assert_eq!(matches1.len(), 1);
+        assert_eq!(matches1[0]["student_id"], stu1.id);
+        assert_eq!(matches1[0]["camera_id"], cam1.id);
+
+        let (st, state_cam2) = read_json(
+            app.clone()
+                .oneshot(
+                    Request::get(format!("/api/display/state?camera_id={}", cam2.id))
+                        .header(header::AUTHORIZATION, format!("Bearer {disp_tok}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let matches2 = state_cam2["recent_matches"].as_array().unwrap();
+        assert_eq!(matches2.len(), 1);
+        assert_eq!(matches2[0]["student_id"], stu2.id);
+        assert_eq!(matches2[0]["camera_id"], cam2.id);
     }
 }

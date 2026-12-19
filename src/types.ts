@@ -1,4 +1,4 @@
-export type UserRole = 'ADMIN' | 'BK' | 'GURU';
+export type UserRole = 'ADMIN' | 'BK' | 'GURU' | 'DISPLAY';
 export type StudentStatus = 'AKTIF' | 'PKL' | 'LULUS' | 'CUTI' | 'IZIN_PANJANG';
 export type GateType = 'MASUK' | 'KELUAR' | 'BOTH';
 export type AttendanceStatus = 'HADIR' | 'TERLAMBAT' | 'ALPA' | 'TIDAK_KELUAR' | 'IZIN' | 'SAKIT';
@@ -644,4 +644,112 @@ export interface SasMatchPreviewResponse {
   unmatched: number;
   saved_mappings: number;
   matches: SasMatchPreviewResultItem[];
+}
+
+export interface DisplayCameraOption {
+  id: number;
+  nama_kamera: string;
+  gate_id: number;
+  gate_nama: string;
+  gate_lokasi: string;
+  gate_tipe: GateType;
+  resolusi: string;
+  fps: number;
+  aktif: boolean;
+  status: 'ONLINE' | 'OFFLINE' | 'ERROR';
+  last_online_at: string | null;
+  capture_max_width?: number | null;
+}
+
+export interface DisplayFaceBox {
+  bbox: [number, number, number, number];
+  frameWidth: number;
+  frameHeight: number;
+  label: string;
+  matchPct: string;
+  anonymous: boolean;
+  detectedAtMs: number;
+}
+
+export interface DisplayMatchItem {
+  key: string;
+  id?: number;
+  detection_id: string;
+  camera_id: number;
+  gate_id: number;
+  student_id: number;
+  nama: string;
+  nickname: string;
+  nisn: string;
+  kelas: string;
+  tipe: 'MASUK' | 'KELUAR' | 'OBSERVASI' | string;
+  status: 'HADIR' | 'TERLAMBAT' | string;
+  similarity: number | null;
+  confidence: number | null;
+  snapshot_path: string | null;
+  foto_ref: string | null;
+  timestamp: string;
+  verified: boolean;
+}
+
+export interface DisplayCaptureItem {
+  id: string;
+  camera_id: number;
+  student_id: number | null;
+  nama: string;
+  kelas: string;
+  status: string;
+  similarity: number | null;
+  snapshot_path: string | null;
+  timestamp: string;
+  anonymous: boolean;
+}
+
+export interface DisplayStats {
+  date: string;
+  hadir_total: number;
+  terlambat_total: number;
+  camera_entered_count: number;
+  camera_hadir_count: number;
+  camera_terlambat_count: number;
+  avg_similarity: number | null;
+}
+
+export interface DisplayStateResponse {
+  ok: boolean;
+  school_name: string;
+  production_mode: boolean;
+  demo_student_id: number | null;
+  tts_mode: TTSMode;
+  camera: {
+    id: number;
+    nama_kamera: string;
+    gate_id: number;
+    resolusi: string;
+    fps: number;
+    aktif: boolean;
+    status: 'ONLINE' | 'OFFLINE' | 'ERROR';
+    last_online_at: string | null;
+    capture_max_width?: number | null;
+  };
+  gate: Gate | null;
+  stats: DisplayStats;
+  recent_matches: Array<{
+    id: number;
+    camera_id: number;
+    gate_id: number;
+    student_id: number;
+    nama: string;
+    nickname: string;
+    nisn: string;
+    kelas: string;
+    tipe: string;
+    status: string;
+    similarity: number | null;
+    confidence: number | null;
+    snapshot_path: string | null;
+    foto_ref: string | null;
+    timestamp: string;
+  }>;
+  recent_captures: DisplayCaptureItem[];
 }

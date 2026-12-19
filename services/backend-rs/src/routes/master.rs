@@ -173,6 +173,7 @@ async fn create_user(
     let clean_role = match role_raw.as_str() {
         "ADMIN" => "ADMIN",
         "BK" => "BK",
+        "DISPLAY" => "DISPLAY",
         _ => "GURU",
     };
 

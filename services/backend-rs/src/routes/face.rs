@@ -671,7 +671,7 @@ fn cancel_all_active_previews() -> usize {
 }
 
 async fn preview_stop(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = require_auth(&state, &headers, Some(&["ADMIN"])) {
+    if let Err(resp) = require_auth(&state, &headers, Some(&["ADMIN", "BK", "DISPLAY"])) {
         return resp;
     }
     let stopped = cancel_all_active_previews();
@@ -683,9 +683,10 @@ async fn preview_stream(
     headers: HeaderMap,
     Query(q): Query<PreviewStreamQuery>,
 ) -> Response {
-    if let Err(resp) = require_auth(&state, &headers, Some(&["ADMIN"])) {
-        return resp;
-    }
+    let auth_user = match require_auth(&state, &headers, Some(&["ADMIN", "BK", "DISPLAY"])) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
 
     let cam_id = q
         .camera_id
@@ -697,14 +698,17 @@ async fn preview_stream(
         .as_ref()
         .and_then(|c| c.capture_max_width)
         .map(|v| normalize_capture_max_width(v as f64));
-    let raw_url = q
-        .rtsp_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| cam.map(|c| c.rtsp_url))
-        .unwrap_or_default();
+    let raw_url = if auth_user.role == "DISPLAY" {
+        cam.map(|c| c.rtsp_url).unwrap_or_default()
+    } else {
+        q.rtsp_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| cam.map(|c| c.rtsp_url))
+            .unwrap_or_default()
+    };
 
     let target_url = match validate_rtsp_stream_url(&raw_url, false) {
         Ok(u) => u,
@@ -1437,6 +1441,19 @@ async fn internal_face_event(
     let confidence = val_f64(body.get("confidence")).unwrap_or(0.9);
     let quality_score = val_f64(body.get("quality_score")).unwrap_or(0.7);
     let snapshot_rel_path = val_opt_nonempty_str(body.get("snapshot_rel_path"));
+    let bbox_val = body.get("bbox").and_then(Value::as_array).and_then(|arr| {
+        if arr.len() == 4 {
+            let nums: Vec<f64> = arr.iter().filter_map(Value::as_f64).collect();
+            if nums.len() == 4 {
+                Some(json!(nums))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    });
+    let track_id = val_i64(body.get("track_id"));
     let embedding = body.get("embedding").and_then(Value::as_array).map(|arr| {
         arr.iter()
             .filter_map(Value::as_f64)
@@ -1465,7 +1482,17 @@ async fn internal_face_event(
                 .get("deduplicated")
                 .and_then(Value::as_bool)
                 == Some(false);
-            for ev in outcome.ws_events {
+            for mut ev in outcome.ws_events {
+                if ev.get("event").and_then(Value::as_str) == Some("face_detected") {
+                    if let Some(obj) = ev.as_object_mut() {
+                        if let Some(ref b) = bbox_val {
+                            obj.insert("bbox".to_string(), b.clone());
+                        }
+                        if let Some(tid) = track_id {
+                            obj.insert("track_id".to_string(), json!(tid));
+                        }
+                    }
+                }
                 state.broadcast_ws(ev);
             }
             if let Some(pm) = outcome.panggil_meta {
@@ -1496,6 +1523,7 @@ async fn internal_face_event(
                         "event": "student_recognized",
                         "camera_id": pm.camera_id,
                         "gate_id": pm.gate_id,
+                        "track_id": track_id,
                         "student_id": pm.student_id,
                         "nama": pm.nama,
                         "nickname": pm.nickname,
@@ -1505,6 +1533,9 @@ async fn internal_face_event(
                         "status": pm.status,
                         "confidence": pm.confidence,
                         "similarity": pm.similarity,
+                        "foto_ref": pm.foto_ref,
+                        "snapshot_path": pm.snapshot_path,
+                        "bbox": bbox_val,
                         "timestamp": pm.timestamp,
                     }));
                 }

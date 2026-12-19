@@ -70,6 +70,8 @@ pub enum SimulateOutcome {
         quality_score: Option<f64>,
     },
     Anonymous {
+        gate_id: i64,
+        confidence: f64,
         quality_score: f64,
         cluster_id: Option<i64>,
         promoted_ready: bool,
@@ -79,6 +81,8 @@ pub enum SimulateOutcome {
         deduplicated: bool,
         log_type: String,
         log_status: String,
+        confidence: f64,
+        similarity: f64,
         quality_score: f64,
         embedding_updated: bool,
         maintenance_optimal: bool,
@@ -88,6 +92,8 @@ pub enum SimulateOutcome {
         nickname: String,
         nisn: String,
         kelas_nama: String,
+        foto_ref: Option<String>,
+        snapshot_path: Option<String>,
         time_now: String,
     },
 }
@@ -673,6 +679,8 @@ impl DbPool {
                 }
                 tx.commit()?;
                 return Ok(SimulateOutcome::Anonymous {
+                    gate_id: cam_gate_id,
+                    confidence,
                     quality_score: q_score,
                     cluster_id: sim_cluster_id,
                     promoted_ready: sim_promoted,
@@ -937,6 +945,8 @@ impl DbPool {
                 deduplicated: eval.deduplicated,
                 log_type: eval.log_type,
                 log_status: eval.log_status,
+                confidence,
+                similarity: confidence,
                 quality_score: q_score,
                 embedding_updated,
                 maintenance_optimal: final_quality >= target.clamp(0.5, 0.99),
@@ -946,6 +956,8 @@ impl DbPool {
                 nickname: nickname_out,
                 nisn: student.nisn,
                 kelas_nama,
+                foto_ref: student.foto_ref.clone(),
+                snapshot_path: student.foto_ref.clone(),
                 time_now: time_now.to_string(),
             }
         };

@@ -50,7 +50,7 @@ interface CamerasGatesViewProps {
   onDeleteCamera: (id: number) => Promise<void>;
   onProbeCamera: (payload: { camera_id?: number; rtsp_url?: string }) => Promise<RtspProbeResult>;
   onStopPreview?: () => Promise<void>;
-  onOpenPanggil: (camId: number) => void;
+  onOpenLiveDisplay: (camId: number) => void;
 }
 
 const PRESET_RESOLUTIONS = ['1280x720', '1920x1080', '2304x1296', '2560x1440', '3840x2160'];
@@ -67,7 +67,7 @@ export const CamerasGatesView: React.FC<CamerasGatesViewProps> = ({
   onDeleteCamera,
   onProbeCamera,
   onStopPreview,
-  onOpenPanggil,
+  onOpenLiveDisplay,
 }) => {
   const [namaGerbang, setNamaGerbang] = useState('');
   const [lokasi, setLokasi] = useState('');
@@ -1100,7 +1100,7 @@ export const CamerasGatesView: React.FC<CamerasGatesViewProps> = ({
                 <th className="py-2 font-medium">Gerbang</th>
                 <th className="py-2 font-medium">Resolusi &amp; Kalibrasi Bounding</th>
                 <th className="py-2 font-medium">Status &amp; Statistik AI Live</th>
-                <th className="py-2 font-medium">Kiosk Panggil</th>
+                <th className="py-2 font-medium">Live Display TV</th>
                 <th className="py-2 font-medium text-right">Kontrol</th>
               </tr>
             </thead>
@@ -1149,8 +1149,8 @@ export const CamerasGatesView: React.FC<CamerasGatesViewProps> = ({
                       {c.last_error && <div className="text-[11px] text-slate-400 max-w-xs truncate">{c.last_error}</div>}
                     </td>
                     <td className="py-2.5">
-                      <button type="button" onClick={() => onOpenPanggil(c.id)} className="inline-flex items-center gap-1 text-blue-700 hover:underline font-medium">
-                        /panggil/{c.id} <ExternalLink className="w-3 h-3" />
+                      <button type="button" onClick={() => onOpenLiveDisplay(c.id)} className="inline-flex items-center gap-1 text-blue-700 hover:underline font-medium">
+                        Live Display #{c.id} <ExternalLink className="w-3 h-3" />
                       </button>
                     </td>
                     <td className="py-2.5 text-right whitespace-nowrap space-x-1.5">

@@ -14,7 +14,7 @@ export interface ProductionReadinessStep {
     | 'students_faces'
     | 'gates_cameras'
     | 'schedules'
-    | 'wa_kiosk'
+    | 'wa_display'
     | 'production_hardening';
   number: number;
   title: string;
@@ -120,10 +120,10 @@ export function evaluateProductionReadiness(params: {
       actionLabel: 'Atur Jadwal Sekolah',
     },
     {
-      id: 'wa_kiosk',
+      id: 'wa_display',
       number: 5,
-      title: 'WhatsApp Gateway & Kiosk Panggil Gerbang',
-      description: 'Hubungkan akun WhatsApp sekolah (QR Chromium / API) dan cek layar Kiosk gerbang.',
+      title: 'WhatsApp Gateway & Live Display TV Gerbang',
+      description: 'Hubungkan akun WhatsApp sekolah (QR Chromium / API) dan cek layar Live Display TV gerbang.',
       done: waAndKioskReady,
       summary: waAndKioskReady
         ? `${connectedWa.length} akun WhatsApp terhubung`

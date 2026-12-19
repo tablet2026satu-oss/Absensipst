@@ -23,7 +23,7 @@ interface ProductionSetupViewProps {
   onMigrateEmbeddings: () => Promise<void>;
   onCleanupStorage: () => Promise<void>;
   onNavigateTab: (tab: SetupStepActionTab) => void;
-  onOpenPanggil: (cameraId: number) => void;
+  onOpenLiveDisplay: (cameraId: number) => void;
   onOpenGuest: () => void;
 }
 
@@ -43,7 +43,7 @@ export const ProductionSetupView: React.FC<ProductionSetupViewProps> = ({
   onMigrateEmbeddings,
   onCleanupStorage,
   onNavigateTab,
-  onOpenPanggil,
+  onOpenLiveDisplay,
   onOpenGuest,
 }) => {
   const [health, setHealth] = useState<HealthSummary | null>(null);
@@ -303,14 +303,14 @@ export const ProductionSetupView: React.FC<ProductionSetupViewProps> = ({
                 <ArrowRight className="w-3.5 h-3.5" />
               </button>
 
-              {step.id === 'wa_kiosk' && (
+              {step.id === 'wa_display' && (
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => onOpenPanggil(defaultCameraId)}
+                    onClick={() => onOpenLiveDisplay(defaultCameraId)}
                     className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md"
                   >
-                    <span>Kiosk #{defaultCameraId}</span>
+                    <span>Live Display #{defaultCameraId}</span>
                     <ExternalLink className="w-3 h-3" />
                   </button>
                   <button
@@ -380,7 +380,7 @@ export const ProductionSetupView: React.FC<ProductionSetupViewProps> = ({
 
             <div>
               <label htmlFor="prod-tts-mode" className="block text-xs text-slate-600 mb-1">
-                Mode Suara Kiosk Panggil
+                Mode Suara Live Display TV
               </label>
               <select
                 id="prod-tts-mode"
@@ -389,7 +389,7 @@ export const ProductionSetupView: React.FC<ProductionSetupViewProps> = ({
                 className="w-full border border-slate-300 rounded-md px-3 py-2 text-xs bg-white"
               >
                 <option value="AUTO_ADAPTIVE">AUTO_ADAPTIVE (Pintar saat gerbang ramai)</option>
-                <option value="FULL_NAME">FULL_NAME (Selalu panggil nama siswa)</option>
+                <option value="FULL_NAME">FULL_NAME (Selalu sebut nama siswa)</option>
                 <option value="CHIME_ONLY">CHIME_ONLY (Bel saja tanpa suara nama)</option>
               </select>
             </div>

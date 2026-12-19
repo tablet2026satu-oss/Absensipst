@@ -19,7 +19,7 @@ interface DashboardViewProps {
   onMarkAllRead: () => Promise<void>;
   onActivateProduction?: () => Promise<void>;
   onMigrateEmbeddings?: () => Promise<void>;
-  onOpenPanggil: (cameraId: number) => void;
+  onOpenLiveDisplay: (cameraId: number) => void;
   onNavigateTab: (tab: 'clusters' | 'reviews' | 'cameras' | 'rejection-logs' | 'whatsapp' | 'settings') => void;
 }
 
@@ -31,7 +31,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onMarkAllRead,
   onActivateProduction,
   onMigrateEmbeddings,
-  onOpenPanggil,
+  onOpenLiveDisplay,
   onNavigateTab,
 }) => {
   const [confirmProd, setConfirmProd] = useState(false);
@@ -966,7 +966,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   <th className="py-2 font-medium">Kamera</th>
                   <th className="py-2 font-medium">Gerbang</th>
                   <th className="py-2 font-medium">Status</th>
-                  <th className="py-2 font-medium text-right">Halaman Panggil</th>
+                  <th className="py-2 font-medium text-right">Live Display TV</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -987,10 +987,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                       <td className="py-2.5 text-right">
                         <button
                           type="button"
-                          onClick={() => onOpenPanggil(cam.id)}
+                          onClick={() => onOpenLiveDisplay(cam.id)}
                           className="inline-flex items-center gap-1 text-blue-700 hover:underline font-medium"
                         >
-                          Buka Kiosk <ExternalLink className="w-3 h-3" />
+                          Buka Display <ExternalLink className="w-3 h-3" />
                         </button>
                       </td>
                     </tr>

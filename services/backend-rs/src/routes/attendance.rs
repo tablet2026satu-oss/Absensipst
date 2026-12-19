@@ -470,6 +470,8 @@ async fn simulate_recognition(
             Json(Value::Object(obj)).into_response()
         }
         Ok(SimulateOutcome::Anonymous {
+            gate_id,
+            confidence: sim_conf,
             quality_score,
             cluster_id,
             promoted_ready,
@@ -487,7 +489,9 @@ async fn simulate_recognition(
             state.broadcast_ws(json!({
                 "event": "face_detected",
                 "camera_id": camera_id,
+                "gate_id": gate_id,
                 "anonymous": true,
+                "confidence": sim_conf,
                 "message": "Wajah baru terdeteksi. Menunggu verifikasi.",
                 "timestamp": time_now,
             }));
@@ -502,6 +506,8 @@ async fn simulate_recognition(
             deduplicated,
             log_type,
             log_status,
+            confidence: sim_conf,
+            similarity: sim_similarity,
             quality_score,
             embedding_updated,
             maintenance_optimal,
@@ -511,6 +517,8 @@ async fn simulate_recognition(
             nickname,
             nisn,
             kelas_nama,
+            foto_ref,
+            snapshot_path,
             time_now,
         }) => {
             if embedding_updated {
@@ -557,6 +565,10 @@ async fn simulate_recognition(
                     "kelas": kelas_nama,
                     "tipe": log_type,
                     "status": log_status,
+                    "confidence": sim_conf,
+                    "similarity": sim_similarity,
+                    "foto_ref": foto_ref,
+                    "snapshot_path": snapshot_path,
                     "timestamp": time_now,
                 }));
             }

@@ -16,7 +16,7 @@ import {
 } from './components/SchedulesView';
 import { WhatsAppView } from './components/WhatsAppView';
 import { SettingsUsersView } from './components/SettingsUsersView';
-import { CallPageView } from './components/CallPageView';
+import { LiveDisplayView } from './components/LiveDisplayView';
 import { GuestPortalView } from './components/GuestPortalView';
 import { HadirView } from './components/HadirView';
 import { LoginView } from './components/LoginView';
@@ -56,13 +56,23 @@ const ROLE_ALLOWED_TABS: Record<User['role'], NavTab[]> = {
   ADMIN: ['dashboard', 'production-setup', 'attendance', 'reports', 'students', 'clusters', 'reviews', 'cameras', 'rejection-logs', 'schedules', 'whatsapp', 'sas-lms', 'settings'],
   BK: ['dashboard', 'attendance', 'reports', 'students', 'clusters', 'reviews', 'rejection-logs', 'schedules', 'whatsapp'],
   GURU: ['dashboard', 'attendance', 'reports'],
+  DISPLAY: [],
 };
 
-type RouteMode = 'home' | 'ortu' | 'hadir' | 'login' | 'setup' | 'production-setup' | 'panggil';
+type RouteMode = 'home' | 'ortu' | 'hadir' | 'login' | 'setup' | 'production-setup' | 'display';
 
-function parseRoute(pathname: string): { mode: RouteMode; cameraId: number } {
-  if (pathname.startsWith('/panggil/')) {
-    return { mode: 'panggil', cameraId: Number(pathname.split('/')[2]) || 1 };
+function parseRoute(pathname: string, search = ''): { mode: RouteMode; cameraId: number } {
+  if (pathname === '/display' || pathname.startsWith('/display/')) {
+    const params = new URLSearchParams(search);
+    const queryCam = Number(params.get('camera_id'));
+    const pathCam = Number(pathname.split('/')[2]);
+    const cameraId =
+      Number.isFinite(queryCam) && queryCam > 0
+        ? Math.trunc(queryCam)
+        : Number.isFinite(pathCam) && pathCam > 0
+          ? Math.trunc(pathCam)
+          : 0;
+    return { mode: 'display', cameraId };
   }
   if (pathname === '/hadir') {
     return { mode: 'hadir', cameraId: 1 };
@@ -96,7 +106,7 @@ export default function App() {
   const toastTimerRef = useRef<number | null>(null);
 
   const [routeView, setRouteView] = useState<{ mode: RouteMode; cameraId: number }>(() =>
-    parseRoute(window.location.pathname)
+    parseRoute(window.location.pathname, window.location.search)
   );
 
   const notify = useCallback((text: string, type: 'ok' | 'err' = 'ok') => {
@@ -105,10 +115,12 @@ export default function App() {
     toastTimerRef.current = window.setTimeout(() => setToast(null), 4500);
   }, []);
 
-  const navigateRoute = (mode: RouteMode, cameraId = 1) => {
+  const navigateRoute = (mode: RouteMode, cameraId = 0) => {
     const target =
-      mode === 'panggil'
-        ? `/panggil/${cameraId}`
+      mode === 'display'
+        ? cameraId > 0
+          ? `/display?camera_id=${cameraId}`
+          : '/display'
         : mode === 'hadir'
           ? '/hadir'
           : mode === 'ortu'
@@ -118,7 +130,8 @@ export default function App() {
               : mode === 'setup'
                 ? '/setup'
                 : '/';
-    if (window.location.pathname !== target) {
+    const currentFull = `${window.location.pathname}${window.location.search}`;
+    if (currentFull !== target) {
       window.history.pushState({}, '', target);
     }
     setRouteView({ mode, cameraId });
@@ -161,7 +174,15 @@ export default function App() {
         setNeedsSetup(Boolean(data.needs_setup));
         if (data.authenticated && data.user) {
           setAuthUser(data.user);
-          await Promise.all([fetchBootstrap(), fetchWorkerStatus()]);
+          if (data.user.role === 'DISPLAY') {
+            const current = parseRoute(window.location.pathname, window.location.search);
+            if (current.mode !== 'display') {
+              window.history.replaceState({}, '', '/display');
+              setRouteView({ mode: 'display', cameraId: 0 });
+            }
+          } else if (parseRoute(window.location.pathname, window.location.search).mode !== 'display') {
+            await Promise.all([fetchBootstrap(), fetchWorkerStatus()]);
+          }
         } else {
           setAuthUser(null);
           setDb(null);
@@ -175,7 +196,7 @@ export default function App() {
       });
 
     const onPop = () => {
-      setRouteView(parseRoute(window.location.pathname));
+      setRouteView(parseRoute(window.location.pathname, window.location.search));
     };
     window.addEventListener('popstate', onPop);
     return () => {
@@ -191,7 +212,15 @@ export default function App() {
   }, [authUser, activeTab]);
 
   useEffect(() => {
-    if (authUser && (routeView.mode === 'login' || routeView.mode === 'production-setup')) {
+    if (!authUser) return;
+    if (authUser.role === 'DISPLAY') {
+      if (routeView.mode !== 'display') {
+        window.history.replaceState({}, '', '/display');
+        setRouteView({ mode: 'display', cameraId: 0 });
+      }
+      return;
+    }
+    if (routeView.mode === 'login' || routeView.mode === 'production-setup') {
       if (routeView.mode === 'production-setup' && authUser.role === 'ADMIN') {
         setActiveTab('production-setup');
       }
@@ -203,14 +232,14 @@ export default function App() {
   const activeTabRef = useRef<NavTab>(activeTab);
   useEffect(() => {
     activeTabRef.current = activeTab;
-    if (authUser && activeTab === 'clusters') {
+    if (authUser && authUser.role !== 'DISPLAY' && activeTab === 'clusters') {
       void fetchBootstrap();
     }
   }, [activeTab, authUser, fetchBootstrap]);
 
   // Poll worker status every 10s + bootstrap every 15s (ONLY when not on config/form tabs and not typing) + WebSocket
   useEffect(() => {
-    if (!authUser || routeView.mode !== 'home') return;
+    if (!authUser || authUser.role === 'DISPLAY' || routeView.mode !== 'home') return;
 
     let disposed = false;
     let ws: WebSocket | null = null;
@@ -364,40 +393,17 @@ export default function App() {
   };
 
   const handleLogout = async () => {
+    const wasDisplay = authUser?.role === 'DISPLAY' || routeView.mode === 'display';
     await fetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
     setAuthUser(null);
     setDb(null);
     setWorkerStatus(null);
     setActiveTab('dashboard');
-    navigateRoute('ortu');
+    navigateRoute(wasDisplay ? 'login' : 'ortu');
   };
 
-  // Kiosk Panggil (/panggil/:cameraId) berjalan mandiri untuk layar monitor gerbang tanpa perlu login admin
-  if (routeView.mode === 'panggil') {
-    return (
-      <CallPageView
-        cameraId={routeView.cameraId}
-        isAuthenticated={Boolean(authUser)}
-        onBack={() => navigateRoute(authUser ? 'home' : 'ortu')}
-        onTriggerDemoEvent={
-          authUser
-            ? async (studentId) => {
-                await apiPost('/api/simulate-recognition', {
-                  camera_id: routeView.cameraId,
-                  student_id: studentId,
-                  anonymous: !studentId,
-                  confidence: 0.94,
-                  forceCall: true,
-                });
-              }
-            : undefined
-        }
-      />
-    );
-  }
-
   // Halaman /hadir (lihat siswa yang sudah absen hari ini, non-publikasi noindex)
-  if (routeView.mode === 'hadir') {
+  if (routeView.mode === 'hadir' && authUser?.role !== 'DISPLAY') {
     return (
       <HadirView
         schoolName={schoolName}
@@ -435,25 +441,62 @@ export default function App() {
     );
   }
 
-  if (routeView.mode === 'login' || routeView.mode === 'setup' || (routeView.mode === 'production-setup' && !authUser)) {
+  if (
+    routeView.mode === 'login' ||
+    routeView.mode === 'setup' ||
+    (routeView.mode === 'production-setup' && !authUser) ||
+    (routeView.mode === 'display' && !authUser)
+  ) {
     const targetProduction = routeView.mode === 'production-setup';
+    const targetDisplay = routeView.mode === 'display';
     const infoBanner =
       routeView.mode === 'setup'
         ? 'Setup awal akun Administrator sudah selesai dan terkunci permanen. Masuk sebagai Admin untuk membuka halaman Setup Produksi.'
         : targetProduction
           ? 'Masuk sebagai Administrator untuk mengakses halaman Setup Produksi Sekolah.'
-          : undefined;
+          : targetDisplay
+            ? 'Masuk menggunakan akun Live Display TV, Admin, Guru BK, atau Wali Kelas untuk memantau gerbang.'
+            : undefined;
     return (
       <LoginView
         schoolName={schoolName}
         infoBanner={infoBanner}
         onSuccess={async (user) => {
           setAuthUser(user);
+          if (user.role === 'DISPLAY') {
+            navigateRoute('display', targetDisplay ? routeView.cameraId : 0);
+            return;
+          }
+          if (targetDisplay) {
+            navigateRoute('display', routeView.cameraId);
+            return;
+          }
           setActiveTab(targetProduction && user.role === 'ADMIN' ? 'production-setup' : 'dashboard');
           navigateRoute('home');
           await Promise.all([fetchBootstrap(), fetchWorkerStatus()]);
         }}
         onBackToPortal={() => navigateRoute('ortu')}
+      />
+    );
+  }
+
+  // Live Display TV (/display) — role DISPLAY langsung diarahkan ke sini tanpa dashboard admin
+  if (authUser && (authUser.role === 'DISPLAY' || routeView.mode === 'display')) {
+    return (
+      <LiveDisplayView
+        schoolName={schoolName}
+        userRole={authUser.role}
+        userName={authUser.name}
+        initialCameraId={routeView.cameraId > 0 ? routeView.cameraId : null}
+        onBackToDashboard={
+          authUser.role !== 'DISPLAY'
+            ? () => {
+                navigateRoute('home');
+                void Promise.all([fetchBootstrap(), fetchWorkerStatus()]);
+              }
+            : undefined
+        }
+        onLogout={handleLogout}
       />
     );
   }
@@ -496,12 +539,11 @@ export default function App() {
         readyClustersCount={readyClustersCount}
         pendingReviewsCount={pendingReviewsCount}
         unreadNotificationsCount={unreadNotifsCount}
-        onOpenPanggil={(camId) => navigateRoute('panggil', camId)}
+        onOpenLiveDisplay={(camId) => navigateRoute('display', camId ?? 0)}
         onOpenGuest={() => navigateRoute('ortu')}
         onOpenHadir={() => navigateRoute('hadir')}
         mobileOpen={mobileOpen}
         onCloseMobile={() => setMobileOpen(false)}
-        defaultCameraId={defaultCameraId}
       />
 
       <div className="flex-1 flex flex-col min-w-0">
@@ -613,7 +655,7 @@ export default function App() {
                     }
                   : undefined
               }
-              onOpenPanggil={(camId) => navigateRoute('panggil', camId)}
+              onOpenLiveDisplay={(camId) => navigateRoute('display', camId)}
               onNavigateTab={(tab) => setActiveTab(tab)}
             />
           )}
@@ -642,7 +684,7 @@ export default function App() {
                 notify(`Pembersihan storage selesai (${freedText} dibebaskan).`);
               }}
               onNavigateTab={(tab) => setActiveTab(tab)}
-              onOpenPanggil={(camId) => navigateRoute('panggil', camId)}
+              onOpenLiveDisplay={(camId) => navigateRoute('display', camId)}
               onOpenGuest={() => navigateRoute('ortu')}
             />
           )}
@@ -658,7 +700,7 @@ export default function App() {
               onSimulateRecognition={async (payload) => {
                 const res = await apiPost('/api/simulate-recognition', payload);
                 if (res.ignored) return res.reason;
-                if (res.anonymous) return `Wajah anonim dicatat (Quality ${res.quality_score}) & dikirim ke Kiosk.`;
+                if (res.anonymous) return `Wajah anonim dicatat (Quality ${res.quality_score}) & dikirim ke Live Display TV.`;
                 return `Event ${res.logType} (${res.logStatus}) dicatat · Quality ${res.quality_score}${res.embeddingUpdated ? ' · Embedding Real-Time Diperbarui' : ''}`;
               }}
             />
@@ -825,7 +867,7 @@ export default function App() {
               onStopPreview={async () => {
                 await apiPost('/api/cameras/preview-stop', {});
               }}
-              onOpenPanggil={(camId) => navigateRoute('panggil', camId)}
+              onOpenLiveDisplay={(camId) => navigateRoute('display', camId)}
             />
           )}
 

@@ -95,7 +95,7 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
         <section className="bg-white border border-slate-200 rounded-lg p-5">
           <div className="flex items-center gap-2 mb-3">
             <ScanEye className="w-4 h-4 text-blue-700" />
-            <h2 className="text-sm font-semibold text-slate-900">Simulasi Deteksi Kamera RTSP (Uji Real-Time ke Kiosk &amp; Log)</h2>
+            <h2 className="text-sm font-semibold text-slate-900">Simulasi Deteksi Kamera RTSP (Uji Real-Time ke Live Display &amp; Log)</h2>
           </div>
           <form onSubmit={handleSimSubmit} className="grid grid-cols-1 sm:grid-cols-5 gap-3 items-end">
             <div>

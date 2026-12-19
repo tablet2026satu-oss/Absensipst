@@ -15,7 +15,7 @@ import {
   classifyAcademicTransition,
   computeScheduledWaDispatchTime,
   shouldTriggerPeakChime,
-  buildKioskSpeechSentence,
+  buildDisplaySpeechSentence,
   blendFaceEmbeddings,
   evaluateFaceMaintenanceProgress,
   extractJpegFramesFromChunk,
@@ -342,13 +342,13 @@ test('computeScheduledWaDispatchTime and shouldTriggerPeakChime handle dismissal
   assert.equal(shouldTriggerPeakChime({ mode: 'FULL_NAME', recentEvents5s: 10, burstThreshold: 3 }), false);
   assert.equal(shouldTriggerPeakChime({ mode: 'AUTO_ADAPTIVE', recentEvents5s: 2, burstThreshold: 3 }), false);
   assert.equal(shouldTriggerPeakChime({ mode: 'AUTO_ADAPTIVE', recentEvents5s: 3, burstThreshold: 3 }), true);
-  assert.equal(buildKioskSpeechSentence({ names: ['Raka'], mode: 'CHIME_ONLY', isPeak: true }), null);
+  assert.equal(buildDisplaySpeechSentence({ names: ['Raka'], mode: 'CHIME_ONLY', isPeak: true }), null);
   assert.equal(
-    buildKioskSpeechSentence({ names: ['Raka'], mode: 'AUTO_ADAPTIVE', isPeak: false }),
+    buildDisplaySpeechSentence({ names: ['Raka'], mode: 'AUTO_ADAPTIVE', isPeak: false }),
     'Silakan masuk, Raka'
   );
   assert.equal(
-    buildKioskSpeechSentence({ names: ['Raka', 'Siti', 'Dimas', 'Fajar', 'Budi'], mode: 'AUTO_ADAPTIVE', isPeak: true }),
+    buildDisplaySpeechSentence({ names: ['Raka', 'Siti', 'Dimas', 'Fajar', 'Budi'], mode: 'AUTO_ADAPTIVE', isPeak: true }),
     'Raka, Siti, Dimas, Fajar'
   );
 });

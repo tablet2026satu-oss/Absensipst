@@ -89,7 +89,7 @@ test('isNonSpaResourcePath blocks assets, api, src, node_modules, vite dev paths
   assert.equal(isNonSpaResourcePath('/'), false);
   assert.equal(isNonSpaResourcePath('/ortu'), false);
   assert.equal(isNonSpaResourcePath('/login'), false);
-  assert.equal(isNonSpaResourcePath('/panggil/4'), false);
+  assert.equal(isNonSpaResourcePath('/display'), false);
 });
 
 test('getStaticCacheControl disables cache for index.html and makes hashed assets immutable', () => {

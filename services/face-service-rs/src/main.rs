@@ -1339,12 +1339,14 @@ async fn dispatch_face_event(
         .header("X-Internal-Token", &state.internal_token)
         .json(&serde_json::json!({
             "camera_id": cam_id,
+            "track_id": tid,
             "student_id": recognized_id,
             "similarity": similarity,
             "confidence": cand.confidence,
             "quality_score": cand.quality_score,
             "face_h_px": cand.face_h_px,
             "ioi_px": cand.ioi_px,
+            "bbox": cand.bbox,
             "from_roi": cand.from_roi,
             "embedding": cand.embedding,
             "snapshot_rel_path": snapshot_rel_path,

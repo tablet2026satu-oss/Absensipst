@@ -379,9 +379,9 @@ export function shouldTriggerPeakChime(params: {
  * Menyusun kalimat TTS gerbang:
  * - CHIME_ONLY -> null (hanya nada bip instan)
  * - FULL_NAME atau kondisi sepi -> "Silakan masuk, <nama>"
- * - AUTO_ADAPTIVE saat jam sibuk -> gabungkan maks 4 nama sekaligus menjadi satu panggilan cepat ("Raka, Siti, Dimas, Fajar")
+ * - AUTO_ADAPTIVE saat jam sibuk -> gabungkan maks 4 nama sekaligus menjadi satu ucapan cepat ("Raka, Siti, Dimas, Fajar")
  */
-export function buildKioskSpeechSentence(params: {
+export function buildDisplaySpeechSentence(params: {
   names: string[];
   mode: 'AUTO_ADAPTIVE' | 'CHIME_ONLY' | 'FULL_NAME';
   isPeak: boolean;

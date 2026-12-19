@@ -741,6 +741,8 @@ pub struct RecognizedWsMeta {
     pub status: String,
     pub confidence: f64,
     pub similarity: f64,
+    pub foto_ref: Option<String>,
+    pub snapshot_path: Option<String>,
     pub timestamp: String,
 }
 
@@ -1208,9 +1210,12 @@ impl DbPool {
                 ws_events.push(json!({
                     "event": "face_detected",
                     "camera_id": cam.id,
+                    "gate_id": cam.gate_id,
                     "anonymous": true,
                     "cluster_id": cluster_id,
                     "hit_count": hit_count_for_ws,
+                    "confidence": input.confidence,
+                    "snapshot_path": effective_snapshot_rel,
                     "message": format!(
                         "Wajah anonim #{} terdeteksi ({}/{} hit).",
                         cluster_id.map(|c| c.to_string()).unwrap_or_default(),
@@ -1489,6 +1494,8 @@ impl DbPool {
                         status: eval.log_status,
                         confidence: input.confidence,
                         similarity: input.similarity,
+                        foto_ref: student.foto_ref.clone(),
+                        snapshot_path: effective_snapshot_rel.clone(),
                         timestamp: now.time_str.clone(),
                     }),
                 }

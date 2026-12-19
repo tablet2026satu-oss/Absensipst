@@ -17,6 +17,7 @@ import {
   Rocket,
   AlertOctagon,
   KeyRound,
+  Tv,
 } from 'lucide-react';
 import type { User } from '../types';
 
@@ -43,12 +44,11 @@ interface SidebarProps {
   readyClustersCount: number;
   pendingReviewsCount: number;
   unreadNotificationsCount: number;
-  onOpenPanggil: (camId: number) => void;
+  onOpenLiveDisplay: (camId?: number) => void;
   onOpenGuest: () => void;
   onOpenHadir: () => void;
   mobileOpen: boolean;
   onCloseMobile: () => void;
-  defaultCameraId?: number;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -59,12 +59,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
   readyClustersCount,
   pendingReviewsCount,
   unreadNotificationsCount,
-  onOpenPanggil,
+  onOpenLiveDisplay,
   onOpenGuest,
   onOpenHadir,
   mobileOpen,
   onCloseMobile,
-  defaultCameraId = 1,
 }) => {
   const role = currentUser.role;
   const allItems: Array<{
@@ -154,11 +153,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <div className="p-3 border-t border-slate-800 space-y-1.5">
           <button
             type="button"
-            onClick={() => onOpenPanggil(defaultCameraId)}
+            onClick={() => onOpenLiveDisplay()}
             className="w-full flex items-center justify-between px-3 py-2 text-xs font-medium text-slate-200 bg-slate-800 hover:bg-slate-700 rounded-md transition-colors"
           >
-            <span>Buka Kiosk Panggil #{defaultCameraId}</span>
-            <ExternalLink className="w-3.5 h-3.5 text-slate-400" />
+            <span>Buka Live Display TV</span>
+            <Tv className="w-3.5 h-3.5 text-slate-400" />
           </button>
           <button
             type="button"

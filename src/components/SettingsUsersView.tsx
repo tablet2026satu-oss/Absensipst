@@ -330,7 +330,7 @@ export const SettingsUsersView: React.FC<SettingsUsersViewProps> = ({
             <input id="set-cutoff" type="time" step="1" value={form.cutoff_keluar} onChange={(e) => updateForm('cutoff_keluar', e.target.value)} className="w-full border border-slate-300 rounded px-2.5 py-1.5 text-xs font-mono" />
           </div>
           <div>
-            <label htmlFor="tts-mode" className="block text-xs text-slate-600 mb-1">Mode Suara Kiosk Gerbang</label>
+            <label htmlFor="tts-mode" className="block text-xs text-slate-600 mb-1">Mode Suara Live Display TV</label>
             <select
               id="tts-mode"
               value={form.tts_mode ?? 'AUTO_ADAPTIVE'}
@@ -994,6 +994,7 @@ export const SettingsUsersView: React.FC<SettingsUsersViewProps> = ({
                   <option value="ADMIN">ADMIN</option>
                   <option value="BK">BK</option>
                   <option value="GURU">GURU</option>
+                  <option value="DISPLAY">DISPLAY (Live Display TV)</option>
                 </select>
                 <button type="submit" className="px-3 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded">Tambah</button>
               </div>
