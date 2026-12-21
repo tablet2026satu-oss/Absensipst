@@ -53,7 +53,7 @@ export const CaptureStrip: React.FC<CaptureStripProps> = ({ captures, cameraName
 
     let dir = 1;
     const timer = window.setInterval(() => {
-      if (pausedRef.current || !scrollerRef.current) return;
+      if (pausedRef.current || !scrollerRef.current || document.visibilityState !== 'visible') return;
       const node = scrollerRef.current;
       const maxScroll = node.scrollWidth - node.clientWidth;
       if (maxScroll <= 8) return;

@@ -34,9 +34,13 @@ use crate::{
         GUEST_RATE_LIMIT_MAX, TTS_CACHE_MAX_BYTES,
     },
     routes::{
-        auth::{client_ip_from_headers, json_error, require_auth},
+        auth::{
+            client_ip_from_headers, extract_session_token, is_request_https, json_error,
+            require_auth,
+        },
         AppState,
     },
+    security::{build_session_cookie_header, SESSION_COOKIE},
 };
 
 pub fn router() -> Router<AppState> {
@@ -125,8 +129,17 @@ async fn handle_ws_socket(mut socket: WebSocket, camera_id: Option<String>, stat
     }
 
     let mut rx = state.ws_tx.subscribe();
+    let mut ping_interval = tokio::time::interval(Duration::from_secs(25));
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Lewati tick pertama yang langsung fired saat dibuat
+    ping_interval.tick().await;
     loop {
         tokio::select! {
+            _ = ping_interval.tick() => {
+                if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    break;
+                }
+            }
             recv_res = rx.recv() => {
                 match recv_res {
                     Ok(payload) => {
@@ -194,10 +207,34 @@ async fn get_display_state(
     if let Err(resp) = require_auth(&state, &headers, Some(&["ADMIN", "BK", "GURU", "DISPLAY"])) {
         return resp;
     }
+    let refreshed_cookie = if let Some(tok) = extract_session_token(&headers) {
+        if state
+            .db
+            .touch_auth_session_if_expiring_soon(&tok, 12 * 3_600_000, 24 * 3_600_000)
+            .unwrap_or(false)
+        {
+            Some(build_session_cookie_header(
+                SESSION_COOKIE,
+                &tok,
+                24 * 3600,
+                is_request_https(&headers),
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let cid = query.camera_id.unwrap_or(0);
     let now = JakartaNowParts::now();
     match state.db.get_display_state(cid, &now.date_str) {
-        Ok(val) => Json(val).into_response(),
+        Ok(val) => {
+            if let Some(cookie) = refreshed_cookie {
+                (StatusCode::OK, [(header::SET_COOKIE, cookie)], Json(val)).into_response()
+            } else {
+                Json(val).into_response()
+            }
+        }
         Err(e) => map_db_err(e),
     }
 }

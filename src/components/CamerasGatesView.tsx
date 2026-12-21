@@ -114,7 +114,12 @@ export const CamerasGatesView: React.FC<CamerasGatesViewProps> = ({
       if (onStopPreview) {
         await onStopPreview();
       } else {
-        await fetch('/api/cameras/preview-stop', { method: 'POST', keepalive: true });
+        await fetch('/api/cameras/preview-stop', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ scope: 'calibration' }),
+          keepalive: true,
+        });
       }
     } catch {
       // ignore transient cleanup failure
@@ -224,7 +229,12 @@ export const CamerasGatesView: React.FC<CamerasGatesViewProps> = ({
   useEffect(() => {
     return () => {
       if (previewOpenRef.current) {
-        fetch('/api/cameras/preview-stop', { method: 'POST', keepalive: true }).catch(() => {});
+        fetch('/api/cameras/preview-stop', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ scope: 'calibration' }),
+          keepalive: true,
+        }).catch(() => {});
       }
     };
   }, []);

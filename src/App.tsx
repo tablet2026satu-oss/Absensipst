@@ -865,7 +865,7 @@ export default function App() {
                 return res;
               }}
               onStopPreview={async () => {
-                await apiPost('/api/cameras/preview-stop', {});
+                await apiPost('/api/cameras/preview-stop', { scope: 'calibration' });
               }}
               onOpenLiveDisplay={(camId) => navigateRoute('display', camId)}
             />

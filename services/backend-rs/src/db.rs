@@ -774,6 +774,23 @@ impl DbPool {
         Ok(Some(user_id))
     }
 
+    pub fn touch_auth_session_if_expiring_soon(
+        &self,
+        token: &str,
+        min_remaining_ms: i64,
+        extend_ms: i64,
+    ) -> Result<bool> {
+        let now_ms = now_epoch_ms();
+        let threshold = now_ms + min_remaining_ms.max(0);
+        let new_expires = now_ms + extend_ms.max(60_000);
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = conn.execute(
+            "UPDATE auth_sessions SET expires_at = ?1 WHERE token = ?2 AND expires_at >= ?3 AND expires_at < ?4",
+            params![new_expires, token, now_ms, threshold],
+        )?;
+        Ok(changed > 0)
+    }
+
     pub fn delete_auth_session(&self, token: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute("DELETE FROM auth_sessions WHERE token = ?1", params![token])?;

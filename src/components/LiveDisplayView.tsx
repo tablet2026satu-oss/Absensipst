@@ -19,12 +19,15 @@ import {
   WifiOff,
 } from 'lucide-react';
 import { useDisplayTts } from '../hooks/useDisplayTts';
+import { useMjpegStream } from '../hooks/useMjpegStream';
 import { resolveCameraCaptureWidth, parseResolutionDimensions } from '../lib/attendanceEngine';
 import {
   computeBoundingBoxPercent,
   DISPLAY_CAMERA_STORAGE_KEY,
-  extractTimeHhMmSs,
   formatSimilarityPercent,
+  getJakartaDateKey,
+  mergeDisplayCaptures,
+  mergeDisplayMatches,
   parseDisplayCameraId,
   prependDisplayCapture,
   prependDisplayMatch,
@@ -64,6 +67,65 @@ interface DetectionPopupState {
   expiresAtMs: number;
 }
 
+const LiveClock: React.FC<{ onDateRollover: (dateKey: string) => void }> = React.memo(
+  ({ onDateRollover }) => {
+    const [clockNow, setClockNow] = useState(() => new Date());
+    const dateKeyRef = useRef<string>(getJakartaDateKey(clockNow));
+
+    useEffect(() => {
+      const id = window.setInterval(() => {
+        const next = new Date();
+        setClockNow(next);
+        const nextKey = getJakartaDateKey(next);
+        if (nextKey !== dateKeyRef.current) {
+          dateKeyRef.current = nextKey;
+          onDateRollover(nextKey);
+        }
+      }, 1000);
+      return () => window.clearInterval(id);
+    }, [onDateRollover]);
+
+    const formattedClock = useMemo(() => {
+      try {
+        return new Intl.DateTimeFormat('id-ID', {
+          timeZone: 'Asia/Jakarta',
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+          hour12: false,
+        }).format(clockNow);
+      } catch {
+        return clockNow.toTimeString().slice(0, 8);
+      }
+    }, [clockNow]);
+
+    const formattedDate = useMemo(() => {
+      try {
+        return new Intl.DateTimeFormat('id-ID', {
+          timeZone: 'Asia/Jakarta',
+          weekday: 'long',
+          day: '2-digit',
+          month: 'short',
+          year: 'numeric',
+        }).format(clockNow);
+      } catch {
+        return clockNow.toISOString().slice(0, 10);
+      }
+    }, [clockNow]);
+
+    return (
+      <div className="text-right font-mono tabular-nums px-2 border-r border-slate-800 pr-3">
+        <div className="text-sm sm:text-base font-bold text-white leading-tight">
+          {formattedClock} <span className="text-[10px] text-slate-400 font-normal">WIB</span>
+        </div>
+        <div className="text-[10px] text-slate-400 leading-tight">{formattedDate}</div>
+      </div>
+    );
+  }
+);
+
+LiveClock.displayName = 'LiveClock';
+
 export const LiveDisplayView: React.FC<LiveDisplayViewProps> = ({
   schoolName,
   userRole,
@@ -73,6 +135,8 @@ export const LiveDisplayView: React.FC<LiveDisplayViewProps> = ({
   onLogout,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const stateAbortRef = useRef<AbortController | null>(null);
+  const stateInFlightRef = useRef<boolean>(false);
 
   const [cameras, setCameras] = useState<DisplayCameraOption[]>([]);
   const [camerasLoading, setCamerasLoading] = useState(true);
@@ -91,21 +155,12 @@ export const LiveDisplayView: React.FC<LiveDisplayViewProps> = ({
   const [activeFaceBox, setActiveFaceBox] = useState<DisplayFaceBox | null>(null);
 
   const [wsStatus, setWsStatus] = useState<'connected' | 'reconnecting' | 'offline'>('offline');
-  const [streamStatus, setStreamStatus] = useState<'idle' | 'active' | 'reconnecting' | 'offline'>('idle');
-  const [streamNonce, setStreamNonce] = useState(1);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [mobilePanel, setMobilePanel] = useState<'all' | 'stream' | 'matches'>('all');
   const [simBusy, setSimBusy] = useState(false);
-  const [clockNow, setClockNow] = useState(() => new Date());
 
   const tts = useDisplayTts();
   const { resetQueueAndCooldowns, enqueueStudentCall, unlocked, muted, toggleMute, speakingKey, lastSpokenText, unlockDisplay } = tts;
-
-  // Jam & tanggal realtime setiap detik
-  useEffect(() => {
-    const id = window.setInterval(() => setClockNow(new Date()), 1000);
-    return () => window.clearInterval(id);
-  }, []);
 
   // Pantau status fullscreen browser
   useEffect(() => {
@@ -115,34 +170,6 @@ export const LiveDisplayView: React.FC<LiveDisplayViewProps> = ({
     document.addEventListener('fullscreenchange', onFsChange);
     return () => document.removeEventListener('fullscreenchange', onFsChange);
   }, []);
-
-  const formattedClock = useMemo(() => {
-    try {
-      return new Intl.DateTimeFormat('id-ID', {
-        timeZone: 'Asia/Jakarta',
-        hour: '2-digit',
-        minute: '2-digit',
-        second: '2-digit',
-        hour12: false,
-      }).format(clockNow);
-    } catch {
-      return clockNow.toTimeString().slice(0, 8);
-    }
-  }, [clockNow]);
-
-  const formattedDate = useMemo(() => {
-    try {
-      return new Intl.DateTimeFormat('id-ID', {
-        timeZone: 'Asia/Jakarta',
-        weekday: 'long',
-        day: '2-digit',
-        month: 'short',
-        year: 'numeric',
-      }).format(clockNow);
-    } catch {
-      return clockNow.toISOString().slice(0, 10);
-    }
-  }, [clockNow]);
 
   const loadCameras = useCallback(async () => {
     setCamerasLoading(true);
@@ -200,13 +227,12 @@ export const LiveDisplayView: React.FC<LiveDisplayViewProps> = ({
   const selectCamera = useCallback(
     (camId: number) => {
       resetQueueAndCooldowns();
+      stateAbortRef.current?.abort();
       setMatches([]);
       setCaptures([]);
       setPopupDetection(null);
       setActiveFaceBox(null);
       setHighlightedKey(null);
-      setStreamStatus('idle');
-      setStreamNonce((n) => n + 1);
       setSelectedCameraId(camId);
       setSelectorOpen(false);
       try {
@@ -223,9 +249,19 @@ export const LiveDisplayView: React.FC<LiveDisplayViewProps> = ({
   );
 
   const loadDisplayState = useCallback(
-    async (camId: number) => {
+    async (camId: number, force = false) => {
+      if (stateInFlightRef.current && !force) return;
+      if (force) {
+        stateAbortRef.current?.abort();
+      }
+      const controller = new AbortController();
+      stateAbortRef.current = controller;
+      stateInFlightRef.current = true;
       try {
-        const res = await fetch(`/api/display/state?camera_id=${encodeURIComponent(String(camId))}`);
+        const res = await fetch(`/api/display/state?camera_id=${encodeURIComponent(String(camId))}`, {
+          signal: controller.signal,
+          cache: 'no-store',
+        });
         if (res.status === 401) {
           onLogout();
           return;
@@ -259,29 +295,19 @@ export const LiveDisplayView: React.FC<LiveDisplayViewProps> = ({
             timestamp: m.timestamp,
             verified: true,
           }));
-        setMatches((prev) => {
-          // Gabungkan initial DB matches dengan item live WS yang sudah ada tanpa duplikat
-          const byKey = new Map<string, DisplayMatchItem>();
-          for (const item of prev) byKey.set(item.key, item);
-          for (const item of mappedMatches) {
-            if (!byKey.has(item.key)) byKey.set(item.key, item);
-          }
-          return Array.from(byKey.values()).slice(0, 10);
-        });
+        setMatches((prev) => mergeDisplayMatches(prev, mappedMatches, 10));
 
         const scopedCaptures = (data.recent_captures ?? []).filter((c) =>
           shouldAcceptCameraEvent(camId, c.camera_id)
         );
-        setCaptures((prev) => {
-          const byId = new Map<string, DisplayCaptureItem>();
-          for (const c of prev) byId.set(c.id, c);
-          for (const c of scopedCaptures) {
-            if (!byId.has(c.id)) byId.set(c.id, c);
-          }
-          return Array.from(byId.values()).slice(0, 20);
-        });
+        setCaptures((prev) => mergeDisplayCaptures(prev, scopedCaptures, 20));
       } catch {
-        // ignore transient polling failure
+        // ignore transient polling/abort failure
+      } finally {
+        if (stateAbortRef.current === controller) {
+          stateAbortRef.current = null;
+          stateInFlightRef.current = false;
+        }
       }
     },
     [onLogout]
@@ -290,22 +316,38 @@ export const LiveDisplayView: React.FC<LiveDisplayViewProps> = ({
   // Muat state kamera terpilih setiap kali selectedCameraId berubah
   useEffect(() => {
     if (!selectedCameraId) return;
-    void loadDisplayState(selectedCameraId);
+    void loadDisplayState(selectedCameraId, true);
+    return () => {
+      stateAbortRef.current?.abort();
+    };
   }, [selectedCameraId, loadDisplayState]);
+
+  const handleDateRollover = useCallback(() => {
+    resetQueueAndCooldowns();
+    setMatches([]);
+    setCaptures([]);
+    setPopupDetection(null);
+    setActiveFaceBox(null);
+    setHighlightedKey(null);
+    if (selectedCameraId) {
+      void loadDisplayState(selectedCameraId, true);
+    }
+  }, [selectedCameraId, loadDisplayState, resetQueueAndCooldowns]);
 
   useEffect(() => {
     setPopupImgFailed(false);
   }, [popupDetection?.detectionId, popupDetection?.snapshotPath]);
 
-  // Auto-clear popup & bounding box saat kedaluwarsa
+  // Auto-clear popup & bounding box hanya saat salah satu aktif (0 idle render!)
   useEffect(() => {
+    if (!popupDetection && !activeFaceBox) return;
     const timer = window.setInterval(() => {
       const now = Date.now();
       setPopupDetection((prev) => (prev && now >= prev.expiresAtMs ? null : prev));
       setActiveFaceBox((prev) => (prev && now - prev.detectedAtMs > 4500 ? null : prev));
     }, 1000);
     return () => window.clearInterval(timer);
-  }, []);
+  }, [popupDetection !== null, activeFaceBox !== null]);
 
   const activeCameraOption = useMemo(
     () => cameras.find((c) => c.id === selectedCameraId) ?? null,
@@ -329,7 +371,22 @@ export const LiveDisplayView: React.FC<LiveDisplayViewProps> = ({
     };
   }, [camResolution, displayState?.camera?.capture_max_width, activeCameraOption?.capture_max_width]);
 
-  // WebSocket + Polling periodik hanya bekerja ketika halaman terbuka, kamera dipilih, dan overlay sudah di-unlock
+  const displayMetaRef = useRef({
+    cameraName,
+    gateName,
+    gateId: activeCameraOption?.gate_id ?? 1,
+    frameWidth: camFrameDims.width,
+    frameHeight: camFrameDims.height,
+  });
+  displayMetaRef.current = {
+    cameraName,
+    gateName,
+    gateId: activeCameraOption?.gate_id ?? 1,
+    frameWidth: camFrameDims.width,
+    frameHeight: camFrameDims.height,
+  };
+
+  // WebSocket realtime aktif selama halaman terbuka & kamera dipilih (ditutup bersih saat tab ditutup)
   useEffect(() => {
     if (!selectedCameraId || !unlocked) {
       setWsStatus('offline');
@@ -339,7 +396,16 @@ export const LiveDisplayView: React.FC<LiveDisplayViewProps> = ({
     let disposed = false;
     let ws: WebSocket | null = null;
     let reconnectTimer: number | null = null;
+    let refreshTimer: number | null = null;
     let attempt = 0;
+
+    const scheduleStateRefresh = () => {
+      if (refreshTimer || disposed) return;
+      refreshTimer = window.setTimeout(() => {
+        refreshTimer = null;
+        if (!disposed) void loadDisplayState(selectedCameraId);
+      }, 600);
+    };
 
     const connect = () => {
       if (disposed) return;
@@ -350,6 +416,8 @@ export const LiveDisplayView: React.FC<LiveDisplayViewProps> = ({
           if (disposed) return;
           attempt = 0;
           setWsStatus('connected');
+          // Sinkronkan ulang statistik bila sempat terputus
+          scheduleStateRefresh();
         };
         ws.onmessage = (ev) => {
           if (disposed) return;
@@ -365,8 +433,10 @@ export const LiveDisplayView: React.FC<LiveDisplayViewProps> = ({
               return;
             }
 
+            const meta = displayMetaRef.current;
+
             if (evName === 'attendance_updated') {
-              void loadDisplayState(selectedCameraId);
+              scheduleStateRefresh();
               return;
             }
 
@@ -394,8 +464,8 @@ export const LiveDisplayView: React.FC<LiveDisplayViewProps> = ({
               if (Array.isArray(msg.bbox) && msg.bbox.length === 4) {
                 setActiveFaceBox({
                   bbox: [Number(msg.bbox[0]), Number(msg.bbox[1]), Number(msg.bbox[2]), Number(msg.bbox[3])],
-                  frameWidth: Number(msg.frame_width) || camFrameDims.width,
-                  frameHeight: Number(msg.frame_height) || camFrameDims.height,
+                  frameWidth: Number(msg.frame_width) || meta.frameWidth,
+                  frameHeight: Number(msg.frame_height) || meta.frameHeight,
                   label: 'Wajah Terdeteksi',
                   matchPct,
                   anonymous: true,
@@ -408,8 +478,8 @@ export const LiveDisplayView: React.FC<LiveDisplayViewProps> = ({
                 studentName: msg.cluster_id ? `Wajah Anonim #${msg.cluster_id}` : 'Wajah Baru Terdeteksi',
                 kelas: 'Belum Terdaftar',
                 matchPct,
-                cameraName,
-                gateName,
+                cameraName: meta.cameraName,
+                gateName: meta.gateName,
                 status: 'TERDETEKSI',
                 snapshotPath: snapPath,
                 anonymous: true,
@@ -441,7 +511,7 @@ export const LiveDisplayView: React.FC<LiveDisplayViewProps> = ({
                 key,
                 detection_id: detectionId,
                 camera_id: selectedCameraId,
-                gate_id: Number(msg.gate_id) || activeCameraOption?.gate_id || 1,
+                gate_id: Number(msg.gate_id) || meta.gateId,
                 student_id: studentId,
                 nama,
                 nickname,
@@ -480,8 +550,8 @@ export const LiveDisplayView: React.FC<LiveDisplayViewProps> = ({
               if (Array.isArray(msg.bbox) && msg.bbox.length === 4) {
                 setActiveFaceBox({
                   bbox: [Number(msg.bbox[0]), Number(msg.bbox[1]), Number(msg.bbox[2]), Number(msg.bbox[3])],
-                  frameWidth: Number(msg.frame_width) || camFrameDims.width,
-                  frameHeight: Number(msg.frame_height) || camFrameDims.height,
+                  frameWidth: Number(msg.frame_width) || meta.frameWidth,
+                  frameHeight: Number(msg.frame_height) || meta.frameHeight,
                   label: nama,
                   matchPct,
                   anonymous: false,
@@ -494,8 +564,8 @@ export const LiveDisplayView: React.FC<LiveDisplayViewProps> = ({
                 studentName: nama,
                 kelas,
                 matchPct,
-                cameraName,
-                gateName,
+                cameraName: meta.cameraName,
+                gateName: meta.gateName,
                 status,
                 snapshotPath: captureImg,
                 anonymous: false,
@@ -507,10 +577,10 @@ export const LiveDisplayView: React.FC<LiveDisplayViewProps> = ({
                 studentKey: `stu-${studentId || nama}`,
                 nama,
                 kelas,
-                gateName,
+                gateName: meta.gateName,
               });
 
-              void loadDisplayState(selectedCameraId);
+              scheduleStateRefresh();
             }
           } catch {
             // ignore malformed JSON
@@ -520,7 +590,7 @@ export const LiveDisplayView: React.FC<LiveDisplayViewProps> = ({
           if (disposed) return;
           setWsStatus('reconnecting');
           attempt += 1;
-          const delay = Math.min(10000, 2000 + attempt * 1500);
+          const delay = Math.min(8000, 1000 + attempt * 1200);
           reconnectTimer = window.setTimeout(connect, delay);
         };
         ws.onerror = () => {
@@ -533,45 +603,43 @@ export const LiveDisplayView: React.FC<LiveDisplayViewProps> = ({
       }
     };
 
-    connect();
-    const poll = window.setInterval(() => {
-      if (document.visibilityState === 'visible') {
-        void loadDisplayState(selectedCameraId);
-      }
-    }, 20000);
-
-    return () => {
+    const closeAll = () => {
       disposed = true;
-      window.clearInterval(poll);
-      if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      if (refreshTimer) {
+        window.clearTimeout(refreshTimer);
+        refreshTimer = null;
+      }
+      if (reconnectTimer) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
       if (ws) {
         try {
           ws.close();
         } catch {
           // ignore
         }
+        ws = null;
       }
     };
-  }, [
-    selectedCameraId,
-    unlocked,
-    loadDisplayState,
-    enqueueStudentCall,
-    cameraName,
-    gateName,
-    activeCameraOption?.gate_id,
-    camFrameDims.width,
-    camFrameDims.height,
-  ]);
 
-  // Auto-retry MJPEG stream jika terputus / timeout 5 menit
-  useEffect(() => {
-    if (!unlocked || !selectedCameraId || streamStatus !== 'reconnecting') return;
-    const t = window.setTimeout(() => {
-      setStreamNonce((n) => n + 1);
-    }, 3500);
-    return () => window.clearTimeout(t);
-  }, [unlocked, selectedCameraId, streamStatus]);
+    window.addEventListener('pagehide', closeAll);
+    window.addEventListener('beforeunload', closeAll);
+    connect();
+    // Polling ringan hanya sebagai pengaman statistik bila ada perubahan di luar event kamera ini
+    const poll = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void loadDisplayState(selectedCameraId);
+      }
+    }, 30000);
+
+    return () => {
+      window.removeEventListener('pagehide', closeAll);
+      window.removeEventListener('beforeunload', closeAll);
+      window.clearInterval(poll);
+      closeAll();
+    };
+  }, [selectedCameraId, unlocked, loadDisplayState, enqueueStudentCall]);
 
   const handleToggleFullscreen = async () => {
     try {
@@ -616,11 +684,18 @@ export const LiveDisplayView: React.FC<LiveDisplayViewProps> = ({
 
   const liveStreamUrl =
     unlocked && selectedCameraId && activeCameraOption?.aktif !== false
-      ? `/api/cameras/preview-stream?camera_id=${selectedCameraId}&fps_mode=5&max_width=1280&t=${streamNonce}`
+      ? `/api/cameras/preview-stream?camera_id=${selectedCameraId}&fps_mode=5&max_width=1280`
       : null;
 
-  const isStreamConnected = streamStatus === 'active' || wsStatus === 'connected';
-  const isReconnecting = wsStatus === 'reconnecting' || streamStatus === 'reconnecting';
+  const stream = useMjpegStream({
+    url: liveStreamUrl,
+    enabled: Boolean(liveStreamUrl),
+    staleTimeoutMs: 9500,
+    onUnauthorized: onLogout,
+  });
+
+  const isStreamConnected = stream.status === 'active' || wsStatus === 'connected';
+  const isReconnecting = wsStatus === 'reconnecting' || stream.status === 'reconnecting';
   const stats = displayState?.stats;
   const accuracyText = formatSimilarityPercent(stats?.avg_similarity ?? null);
 
@@ -723,12 +798,7 @@ export const LiveDisplayView: React.FC<LiveDisplayViewProps> = ({
               </div>
             </div>
 
-            <div className="text-right font-mono tabular-nums px-2 border-r border-slate-800 pr-3">
-              <div className="text-sm sm:text-base font-bold text-white leading-tight">
-                {formattedClock} <span className="text-[10px] text-slate-400 font-normal">WIB</span>
-              </div>
-              <div className="text-[10px] text-slate-400 leading-tight">{formattedDate}</div>
-            </div>
+            <LiveClock onDateRollover={handleDateRollover} />
 
             <div className="flex items-center gap-1.5 shrink-0">
               <button
@@ -887,17 +957,20 @@ export const LiveDisplayView: React.FC<LiveDisplayViewProps> = ({
           >
             {/* Frame Video CCTV + Overlay Bounding Box + Popup Deteksi */}
             <div className="relative flex-1 bg-slate-950 flex items-center justify-center overflow-hidden min-h-[220px] sm:min-h-[340px]">
-              {liveStreamUrl && streamStatus !== 'offline' ? (
+              {liveStreamUrl && stream.frameSrc ? (
                 <div
                   className="relative w-full max-w-full"
                   style={{ aspectRatio: `${camFrameDims.width} / ${camFrameDims.height}` }}
                 >
                   <img
-                    key={`${liveStreamUrl}`}
-                    src={liveStreamUrl}
+                    data-testid="live-stream-img"
+                    data-stream-status={stream.status}
+                    data-frame-count={stream.frameCount}
+                    data-stream-attempts={stream.attempts}
+                    src={stream.frameSrc}
                     alt={`Live CCTV ${cameraName}`}
-                    onLoad={() => setStreamStatus('active')}
-                    onError={() => setStreamStatus('reconnecting')}
+                    onLoad={stream.notifyFrameRendered}
+                    onError={stream.notifyFrameRendered}
                     className="w-full h-full object-fill block"
                   />
 
@@ -930,30 +1003,34 @@ export const LiveDisplayView: React.FC<LiveDisplayViewProps> = ({
                   )}
                 </div>
               ) : (
-                <div className="p-6 text-center space-y-2.5 max-w-md">
+                <div
+                  className="p-6 text-center space-y-2.5 max-w-md"
+                  data-stream-status={stream.status}
+                  data-stream-attempts={stream.attempts}
+                >
                   <Camera className="w-10 h-10 text-slate-600 mx-auto" />
                   <div className="text-sm font-semibold text-slate-300">
                     {!unlocked
                       ? 'Stream CCTV siap dimulai'
                       : activeCameraOption?.aktif === false
                         ? `${cameraName} sedang dinonaktifkan`
-                        : `Menunggu frame video dari ${cameraName}`}
+                        : stream.status === 'reconnecting'
+                          ? `Menyambung ulang ke stream ${cameraName}...`
+                          : `Menunggu frame video dari ${cameraName}`}
                   </div>
                   <p className="text-xs text-slate-500">
                     {unlocked
-                      ? 'Deteksi wajah realtime tetap berjalan otomatis melalui WebSocket saat kamera mengirim frame ke service AI.'
+                      ? 'Deteksi wajah realtime tetap berjalan otomatis melalui WebSocket. Stream video akan terhubung dan tersambung ulang otomatis selama halaman terbuka.'
                       : 'Tekan tombol Mulai Display di layar untuk membuka aliran video dan suara panggilan.'}
                   </p>
-                  {unlocked && (
+                  {unlocked && activeCameraOption?.aktif !== false && (
                     <button
                       type="button"
-                      onClick={() => {
-                        setStreamStatus('idle');
-                        setStreamNonce((n) => n + 1);
-                      }}
+                      onClick={stream.retryNow}
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-200 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg"
                     >
-                      <RefreshCw className="w-3.5 h-3.5" /> Muat Ulang Stream
+                      <RefreshCw className={`w-3.5 h-3.5 ${stream.status === 'reconnecting' ? 'animate-spin' : ''}`} />
+                      Muat Ulang Stream
                     </button>
                   )}
                 </div>

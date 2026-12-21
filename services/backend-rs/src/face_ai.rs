@@ -542,9 +542,10 @@ pub fn build_ffmpeg_live_preview_args(
         args.push("-vf".to_string());
         args.push(vf);
     }
+    let jpeg_q = if fps_mode == "native" { "2" } else { "5" };
     args.extend([
         "-q:v".to_string(),
-        "2".to_string(),
+        jpeg_q.to_string(),
         "-f".to_string(),
         "image2pipe".to_string(),
         "-vcodec".to_string(),

@@ -4,8 +4,8 @@ use std::{
     path::Path,
     process::Stdio,
     sync::{
-        atomic::{AtomicU64, Ordering},
-        Mutex as StdMutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex as StdMutex, OnceLock,
     },
     time::{Duration, Instant},
 };
@@ -22,7 +22,7 @@ use base64::{engine::general_purpose::STANDARD as BASE64_STD, Engine as _};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::{io::AsyncReadExt, process::Command, sync::mpsc};
-use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::{wrappers::ReceiverStream, Stream};
 
 use crate::{
     attendance::{compute_quality_score, deterministic_vec_from_seed, JakartaNowParts},
@@ -411,11 +411,18 @@ async fn update_camera(
         || cap_width_patch.is_some()
         || fps_patch.is_some();
 
+    let old_rtsp_url = state
+        .db
+        .get_camera_by_id(id)
+        .ok()
+        .flatten()
+        .map(|c| c.rtsp_url);
+
     match state.db.update_camera(
         id,
         nama_patch,
         gate_patch,
-        rtsp_patch,
+        rtsp_patch.clone(),
         resolusi_patch,
         fps_patch,
         aktif_patch,
@@ -424,8 +431,11 @@ async fn update_camera(
         cap_width_patch,
     ) {
         Ok(cam) => {
-            if is_calibration_save {
-                let _ = cancel_all_active_previews();
+            if is_calibration_save || rtsp_patch.is_some() || aktif_patch == Some(false) {
+                if let Some(ref prev_url) = old_rtsp_url {
+                    let _ = cancel_previews_for_url(prev_url);
+                }
+                let _ = cancel_previews_for_url(&cam.rtsp_url);
             }
             spawn_face_camera_reload(&state);
             Json(json!({ "ok": true, "camera": cam })).into_response()
@@ -650,31 +660,413 @@ async fn probe_camera(
     }
 }
 
-static ACTIVE_PREVIEWS: OnceLock<StdMutex<HashMap<String, (u64, tokio::sync::watch::Sender<bool>)>>> =
-    OnceLock::new();
+const PREVIEW_EMPTY_GRACE: Duration = Duration::from_millis(2500);
+const PREVIEW_STALL_TIMEOUT: Duration = Duration::from_secs(15);
+const PREVIEW_VIEWER_EVICT_AFTER: Duration = Duration::from_secs(15);
+const PREVIEW_TICK_INTERVAL: Duration = Duration::from_millis(250);
 
-fn active_previews_map() -> &'static StdMutex<HashMap<String, (u64, tokio::sync::watch::Sender<bool>)>>
-{
-    ACTIVE_PREVIEWS.get_or_init(|| StdMutex::new(HashMap::new()))
+type PreviewSubscriber = (u64, Instant, mpsc::Sender<Result<Bytes, std::io::Error>>);
+
+struct PreviewHub {
+    id: u64,
+    key: String,
+    target_url: String,
+    fps_mode: String,
+    max_width: i64,
+    removed: AtomicBool,
+    cancel_tx: tokio::sync::watch::Sender<bool>,
+    latest_frame: StdMutex<Option<Bytes>>,
+    subscribers: StdMutex<Vec<PreviewSubscriber>>,
+    last_empty_at: StdMutex<Option<Instant>>,
+}
+
+impl PreviewHub {
+    fn add_subscriber(
+        &self,
+        viewer_id: u64,
+        tx: mpsc::Sender<Result<Bytes, std::io::Error>>,
+    ) {
+        if let Ok(latest) = self.latest_frame.lock() {
+            if let Some(frame) = latest.as_ref() {
+                let _ = tx.try_send(Ok(frame.clone()));
+            }
+        }
+        if let Ok(mut subs) = self.subscribers.lock() {
+            subs.push((viewer_id, Instant::now(), tx));
+        }
+        if let Ok(mut empty) = self.last_empty_at.lock() {
+            *empty = None;
+        }
+    }
+
+    fn remove_subscriber(&self, viewer_id: u64) {
+        let now_empty = if let Ok(mut subs) = self.subscribers.lock() {
+            subs.retain(|(id, _, _)| *id != viewer_id);
+            subs.is_empty()
+        } else {
+            false
+        };
+        if now_empty {
+            if let Ok(mut empty) = self.last_empty_at.lock() {
+                if empty.is_none() {
+                    *empty = Some(Instant::now());
+                }
+            }
+        }
+    }
+
+    fn broadcast_frame_tracked(&self, payload: Bytes) {
+        if let Ok(mut latest) = self.latest_frame.lock() {
+            *latest = Some(payload.clone());
+        }
+        let now = Instant::now();
+        let became_empty = if let Ok(mut subs) = self.subscribers.lock() {
+            let had_any = !subs.is_empty();
+            subs.retain_mut(|(_, last_sent, sub_tx)| {
+                if sub_tx.is_closed() {
+                    return false;
+                }
+                match sub_tx.try_send(Ok(payload.clone())) {
+                    Ok(()) => {
+                        *last_sent = now;
+                        true
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => false,
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        now.duration_since(*last_sent) < PREVIEW_VIEWER_EVICT_AFTER
+                    }
+                }
+            });
+            had_any && subs.is_empty()
+        } else {
+            false
+        };
+        if became_empty {
+            if let Ok(mut empty) = self.last_empty_at.lock() {
+                if empty.is_none() {
+                    *empty = Some(now);
+                }
+            }
+        }
+    }
+
+    fn prune_closed_subscribers(&self) -> bool {
+        let now = Instant::now();
+        let became_empty = if let Ok(mut subs) = self.subscribers.lock() {
+            let had_any = !subs.is_empty();
+            subs.retain(|(_, _, sub_tx)| !sub_tx.is_closed());
+            had_any && subs.is_empty()
+        } else {
+            false
+        };
+        if became_empty {
+            if let Ok(mut empty) = self.last_empty_at.lock() {
+                if empty.is_none() {
+                    *empty = Some(now);
+                }
+            }
+        }
+        self.subscribers
+            .lock()
+            .map(|s| s.is_empty())
+            .unwrap_or(true)
+    }
+}
+
+struct ViewerGuard {
+    hub: Arc<PreviewHub>,
+    viewer_id: u64,
+}
+
+impl Drop for ViewerGuard {
+    fn drop(&mut self) {
+        self.hub.remove_subscriber(self.viewer_id);
+    }
+}
+
+struct GuardedStream<S> {
+    inner: S,
+    _guard: ViewerGuard,
+}
+
+impl<S: Stream + Unpin> Stream for GuardedStream<S> {
+    type Item = S::Item;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        std::pin::Pin::new(&mut self.inner).poll_next(cx)
+    }
+}
+
+static ACTIVE_PREVIEW_HUBS: OnceLock<StdMutex<HashMap<String, Arc<PreviewHub>>>> = OnceLock::new();
+static NEXT_PREVIEW_HUB_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_PREVIEW_VIEWER_ID: AtomicU64 = AtomicU64::new(1);
+
+fn active_preview_hubs() -> &'static StdMutex<HashMap<String, Arc<PreviewHub>>> {
+    ACTIVE_PREVIEW_HUBS.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn format_mjpeg_frame(frame: &[u8]) -> Bytes {
+    let hdr = format!(
+        "--ffmpegframe\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+        frame.len()
+    );
+    let mut payload = Vec::with_capacity(hdr.len() + frame.len() + 2);
+    payload.extend_from_slice(hdr.as_bytes());
+    payload.extend_from_slice(frame);
+    payload.extend_from_slice(b"\r\n");
+    Bytes::from(payload)
+}
+
+fn should_shutdown_hub_if_empty(hub: &Arc<PreviewHub>) -> bool {
+    let Ok(mut map) = active_preview_hubs().lock() else {
+        return false;
+    };
+    let is_empty_past_grace = {
+        let subs_empty = hub.subscribers.lock().map(|s| s.is_empty()).unwrap_or(true);
+        let empty_elapsed = hub
+            .last_empty_at
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .is_some_and(|t| t.elapsed() >= PREVIEW_EMPTY_GRACE);
+        subs_empty && empty_elapsed
+    };
+    if is_empty_past_grace {
+        hub.removed.store(true, Ordering::SeqCst);
+        if map.get(&hub.key).is_some_and(|cur| cur.id == hub.id) {
+            map.remove(&hub.key);
+        }
+        return true;
+    }
+    false
+}
+
+fn remove_hub_from_map(hub: &Arc<PreviewHub>) {
+    hub.removed.store(true, Ordering::SeqCst);
+    if let Ok(mut map) = active_preview_hubs().lock() {
+        if map.get(&hub.key).is_some_and(|cur| cur.id == hub.id) {
+            map.remove(&hub.key);
+        }
+    }
+}
+
+fn cancel_previews_for_url(target_url: &str) -> usize {
+    let mut stopped = 0usize;
+    if let Ok(mut map) = active_preview_hubs().lock() {
+        let keys: Vec<String> = map
+            .iter()
+            .filter(|(_, hub)| hub.target_url == target_url)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in keys {
+            if let Some(hub) = map.remove(&key) {
+                hub.removed.store(true, Ordering::SeqCst);
+                let _ = hub.cancel_tx.send(true);
+                stopped += 1;
+            }
+        }
+    }
+    stopped
 }
 
 fn cancel_all_active_previews() -> usize {
-    let map = active_previews_map();
     let mut stopped = 0usize;
-    if let Ok(mut guard) = map.lock() {
-        for (_, (_, cancel_tx)) in guard.drain() {
-            let _ = cancel_tx.send(true);
+    if let Ok(mut map) = active_preview_hubs().lock() {
+        for (_, hub) in map.drain() {
+            hub.removed.store(true, Ordering::SeqCst);
+            let _ = hub.cancel_tx.send(true);
             stopped += 1;
         }
     }
     stopped
 }
 
-async fn preview_stop(State(state): State<AppState>, headers: HeaderMap) -> Response {
+async fn run_preview_hub_worker(
+    hub: Arc<PreviewHub>,
+    mut cancel_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut blocked_bins: HashSet<String> = HashSet::new();
+    let mut timeout_flag = "-stimeout".to_string();
+    let mut backoff_ms: u64 = 1000;
+    let mut tick = tokio::time::interval(PREVIEW_TICK_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        if *cancel_rx.borrow() || should_shutdown_hub_if_empty(&hub) {
+            break;
+        }
+        hub.prune_closed_subscribers();
+
+        let resolution = resolve_ffmpeg_details(&blocked_bins);
+        let args = build_ffmpeg_live_preview_args(
+            &hub.target_url,
+            &hub.fps_mode,
+            &timeout_flag,
+            hub.max_width,
+        );
+        let mut cmd = Command::new(&resolution.binary);
+        cmd.args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let Ok(mut child) = cmd.spawn() else {
+            blocked_bins.insert(resolution.binary);
+            if blocked_bins.len() >= 4 {
+                blocked_bins.clear();
+            }
+            let wait_until = Instant::now() + Duration::from_millis(backoff_ms);
+            while Instant::now() < wait_until {
+                tokio::select! {
+                    _ = async { drop(cancel_rx.wait_for(|v| *v).await); } => {
+                        remove_hub_from_map(&hub);
+                        return;
+                    }
+                    _ = tick.tick() => {
+                        hub.prune_closed_subscribers();
+                        if should_shutdown_hub_if_empty(&hub) {
+                            return;
+                        }
+                    }
+                }
+            }
+            backoff_ms = (backoff_ms * 2).min(5000);
+            continue;
+        };
+
+        let Some(mut stdout) = child.stdout.take() else {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            break;
+        };
+        let stderr_opt = child.stderr.take();
+        let stderr_handle = tokio::spawn(async move {
+            let mut acc = String::new();
+            if let Some(mut se) = stderr_opt {
+                let mut buf = [0u8; 2048];
+                while let Ok(n) = se.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    acc.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if acc.len() > 2000 {
+                        let start = acc.len() - 1000;
+                        acc = acc[start..].to_string();
+                    }
+                }
+            }
+            acc
+        });
+
+        let mut jpeg_buf: Vec<u8> = Vec::new();
+        let mut read_buf = [0u8; 32 * 1024];
+        let mut got_any_frame = false;
+        let mut last_data_at = Instant::now();
+        let mut stop_hub = false;
+
+        loop {
+            tokio::select! {
+                _ = async { drop(cancel_rx.wait_for(|v| *v).await); } => {
+                    stop_hub = true;
+                    break;
+                }
+                _ = tick.tick() => {
+                    hub.prune_closed_subscribers();
+                    if should_shutdown_hub_if_empty(&hub) {
+                        stop_hub = true;
+                        break;
+                    }
+                    if last_data_at.elapsed() >= PREVIEW_STALL_TIMEOUT {
+                        break;
+                    }
+                }
+                read_res = stdout.read(&mut read_buf) => {
+                    match read_res {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            last_data_at = Instant::now();
+                            let frames = extract_jpeg_frames_from_chunk(&mut jpeg_buf, &read_buf[..n]);
+                            for frame in frames {
+                                got_any_frame = true;
+                                backoff_ms = 1000;
+                                hub.broadcast_frame_tracked(format_mjpeg_frame(&frame));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        let stderr_tail = if stop_hub {
+            stderr_handle.abort();
+            String::new()
+        } else {
+            stderr_handle.await.unwrap_or_default()
+        };
+
+        if stop_hub || *cancel_rx.borrow() {
+            break;
+        }
+        if !got_any_frame {
+            if let Some(next_flag) = next_ffmpeg_timeout_flag(&timeout_flag, &stderr_tail) {
+                timeout_flag = next_flag.to_string();
+                continue;
+            }
+        }
+
+        // Sambung ulang otomatis selama masih ada browser/TV yang menonton
+        let wait_until = Instant::now() + Duration::from_millis(backoff_ms);
+        while Instant::now() < wait_until {
+            tokio::select! {
+                _ = async { drop(cancel_rx.wait_for(|v| *v).await); } => {
+                    remove_hub_from_map(&hub);
+                    return;
+                }
+                _ = tick.tick() => {
+                    hub.prune_closed_subscribers();
+                    if should_shutdown_hub_if_empty(&hub) {
+                        return;
+                    }
+                }
+            }
+        }
+        backoff_ms = (backoff_ms * 2).min(5000);
+    }
+
+    remove_hub_from_map(&hub);
+}
+
+async fn preview_stop(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    raw_body: Bytes,
+) -> Response {
     if let Err(resp) = require_auth(&state, &headers, Some(&["ADMIN", "BK", "DISPLAY"])) {
         return resp;
     }
-    let stopped = cancel_all_active_previews();
+    let body: Value = serde_json::from_slice(&raw_body).unwrap_or_else(|_| json!({}));
+    let force = body.get("force").and_then(Value::as_bool).unwrap_or(false);
+    let scope = body.get("scope").and_then(Value::as_str).unwrap_or("");
+    let stopped = if force {
+        cancel_all_active_previews()
+    } else if scope == "calibration" {
+        // Biarkan ViewerGuard menutup stream kalibrasi tanpa memutus Live Display TV aktif
+        0
+    } else if let Some(cid) = body.get("camera_id").and_then(Value::as_i64).filter(|&v| v > 0) {
+        if let Ok(Some(cam)) = state.db.get_camera_by_id(cid) {
+            cancel_previews_for_url(&cam.rtsp_url)
+        } else {
+            0
+        }
+    } else {
+        0
+    };
     Json(json!({ "ok": true, "stopped": stopped })).into_response()
 }
 
@@ -737,166 +1129,58 @@ async fn preview_stream(
         .or(cam_cap_w)
         .unwrap_or(default_cap_w);
 
-    static NEXT_PREVIEW_ID: AtomicU64 = AtomicU64::new(1);
+    let hub_key = format!("{target_url}\0{fps_mode}\0{max_width}");
+    let viewer_id = NEXT_PREVIEW_VIEWER_ID.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(2);
 
-    struct PreviewStreamGuard {
-        key: String,
-        id: u64,
-        map: &'static StdMutex<HashMap<String, (u64, tokio::sync::watch::Sender<bool>)>>,
-    }
-
-    impl Drop for PreviewStreamGuard {
-        fn drop(&mut self) {
-            if let Ok(mut guard) = self.map.lock() {
-                if guard.get(&self.key).is_some_and(|(cur_id, _)| *cur_id == self.id) {
-                    guard.remove(&self.key);
-                }
+    let (hub, spawn_cancel_rx) = {
+        let mut map = match active_preview_hubs().lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Gagal mengakses hub stream CCTV.",
+                )
             }
+        };
+        let existing_live = map
+            .get(&hub_key)
+            .filter(|h| !h.removed.load(Ordering::SeqCst))
+            .cloned();
+        if let Some(existing) = existing_live {
+            existing.add_subscriber(viewer_id, tx);
+            (existing, None)
+        } else {
+            let hub_id = NEXT_PREVIEW_HUB_ID.fetch_add(1, Ordering::Relaxed);
+            let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+            let created = Arc::new(PreviewHub {
+                id: hub_id,
+                key: hub_key.clone(),
+                target_url,
+                fps_mode,
+                max_width,
+                removed: AtomicBool::new(false),
+                cancel_tx,
+                latest_frame: StdMutex::new(None),
+                subscribers: StdMutex::new(Vec::new()),
+                last_empty_at: StdMutex::new(None),
+            });
+            created.add_subscriber(viewer_id, tx);
+            map.insert(hub_key, Arc::clone(&created));
+            (created, Some(cancel_rx))
         }
-    }
-
-    let previews_map = active_previews_map();
-    let stream_id = NEXT_PREVIEW_ID.fetch_add(1, Ordering::Relaxed);
-    let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
-    if let Ok(mut guard) = previews_map.lock() {
-        if let Some((_, prev_tx)) = guard.insert(target_url.clone(), (stream_id, cancel_tx)) {
-            let _ = prev_tx.send(true);
-        }
-    }
-    let guard = PreviewStreamGuard {
-        key: target_url.clone(),
-        id: stream_id,
-        map: previews_map,
     };
 
-    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(8);
+    if let Some(cancel_rx) = spawn_cancel_rx {
+        tokio::spawn(run_preview_hub_worker(Arc::clone(&hub), cancel_rx));
+    }
 
-    tokio::spawn(async move {
-        let _stream_guard = guard;
-        let stream_started = Instant::now();
-        let max_stream_duration = Duration::from_secs(5 * 60);
-        let mut blocked_bins: HashSet<String> = HashSet::new();
-        let mut timeout_flag = "-stimeout".to_string();
+    let guarded_stream = GuardedStream {
+        inner: ReceiverStream::new(rx),
+        _guard: ViewerGuard { hub, viewer_id },
+    };
 
-        for _attempt in 0..4 {
-            if tx.is_closed() || *cancel_rx.borrow() || stream_started.elapsed() >= max_stream_duration {
-                break;
-            }
-            let resolution = resolve_ffmpeg_details(&blocked_bins);
-            let args = build_ffmpeg_live_preview_args(
-                &target_url,
-                &fps_mode,
-                &timeout_flag,
-                max_width,
-            );
-            let mut cmd = Command::new(&resolution.binary);
-            cmd.args(&args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
-
-            let Ok(mut child) = cmd.spawn() else {
-                blocked_bins.insert(resolution.binary);
-                continue;
-            };
-
-            let Some(mut stdout) = child.stdout.take() else {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                break;
-            };
-            let stderr_opt = child.stderr.take();
-            let stderr_handle = tokio::spawn(async move {
-                let mut acc = String::new();
-                if let Some(mut se) = stderr_opt {
-                    let mut buf = [0u8; 2048];
-                    while let Ok(n) = se.read(&mut buf).await {
-                        if n == 0 {
-                            break;
-                        }
-                        acc.push_str(&String::from_utf8_lossy(&buf[..n]));
-                        if acc.len() > 2000 {
-                            let start = acc.len() - 1000;
-                            acc = acc[start..].to_string();
-                        }
-                    }
-                }
-                acc
-            });
-
-            let mut jpeg_buf: Vec<u8> = Vec::new();
-            let mut read_buf = [0u8; 32 * 1024];
-            let mut got_any_frame = false;
-
-            loop {
-                if stream_started.elapsed() >= max_stream_duration {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    stderr_handle.abort();
-                    return;
-                }
-                tokio::select! {
-                    _ = async { drop(cancel_rx.wait_for(|v| *v).await); } => {
-                        let _ = child.kill().await;
-                        let _ = child.wait().await;
-                        stderr_handle.abort();
-                        return;
-                    }
-                    _ = tx.closed() => {
-                        let _ = child.kill().await;
-                        let _ = child.wait().await;
-                        stderr_handle.abort();
-                        return;
-                    }
-                    read_res = tokio::time::timeout(Duration::from_secs(20), stdout.read(&mut read_buf)) => {
-                        match read_res {
-                            Ok(Ok(0)) | Ok(Err(_)) => break,
-                            Err(_) => {
-                                let _ = child.kill().await;
-                                let _ = child.wait().await;
-                                stderr_handle.abort();
-                                return;
-                            }
-                            Ok(Ok(n)) => {
-                                let frames = extract_jpeg_frames_from_chunk(&mut jpeg_buf, &read_buf[..n]);
-                                for frame in frames {
-                                    got_any_frame = true;
-                                    let hdr = format!(
-                                        "--ffmpegframe\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
-                                        frame.len()
-                                    );
-                                    let mut payload = Vec::with_capacity(hdr.len() + frame.len() + 2);
-                                    payload.extend_from_slice(hdr.as_bytes());
-                                    payload.extend_from_slice(&frame);
-                                    payload.extend_from_slice(b"\r\n");
-                                    if tx.send(Ok(Bytes::from(payload))).await.is_err() {
-                                        let _ = child.kill().await;
-                                        let _ = child.wait().await;
-                                        stderr_handle.abort();
-                                        return;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            let stderr_tail = stderr_handle.await.unwrap_or_default();
-            if !got_any_frame {
-                if let Some(next_flag) = next_ffmpeg_timeout_flag(&timeout_flag, &stderr_tail) {
-                    timeout_flag = next_flag.to_string();
-                    continue;
-                }
-            }
-            break;
-        }
-    });
-
-    let mut resp = Response::new(Body::from_stream(ReceiverStream::new(rx)));
+    let mut resp = Response::new(Body::from_stream(guarded_stream));
     *resp.status_mut() = StatusCode::OK;
     let hdrs = resp.headers_mut();
     hdrs.insert(

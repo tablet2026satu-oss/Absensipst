@@ -86,7 +86,7 @@ pub(crate) fn client_ip_from_headers(
         .unwrap_or_else(|| "127.0.0.1".to_string())
 }
 
-fn is_request_https(headers: &HeaderMap) -> bool {
+pub(crate) fn is_request_https(headers: &HeaderMap) -> bool {
     headers
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())
@@ -95,7 +95,7 @@ fn is_request_https(headers: &HeaderMap) -> bool {
         .unwrap_or(false)
 }
 
-fn extract_session_token(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn extract_session_token(headers: &HeaderMap) -> Option<String> {
     if let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
         if let Some(tok) = auth.strip_prefix("Bearer ") {
             let trimmed = tok.trim();
